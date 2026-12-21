@@ -311,13 +311,13 @@
                                                  intervalMs:cfg.captureIntervalMs
                                                initialDelay:initialDelay
                                       allowPermissionPrompt:NO
-                                                 completion:^(NSInteger savedCount) {
+                                                 completion:^(NSInteger savedCount, NSString *errorDetail) {
         if (savedCount > 0) {
             weakSelf.pendingCapturedPhotos += savedCount;
         }
-        NSString *detail = [NSString stringWithFormat:@"%@%@",
-                            startAlarm ? @"已响警报 · " : @"静默 · ",
-                            destLabel];
+        NSString *detail = (savedCount > 0)
+            ? [NSString stringWithFormat:@"%@%@", startAlarm ? @"已响警报 · " : @"静默 · ", destLabel]
+            : (errorDetail ?: @"抓拍失败");
         LockGuardAppendEventLog(reasonTitle, savedCount, detail);
     }];
 }
@@ -564,12 +564,12 @@
                                                      intervalMs:cfg.captureIntervalMs
                                                    initialDelay:0.1
                                           allowPermissionPrompt:YES
-                                                     completion:^(NSInteger savedCount) {
+                                                     completion:^(NSInteger savedCount, NSString *errorDetail) {
             NSString *destLabel = [self destinationLabelForConfig:cfg];
             NSString *msg = (savedCount > 0)
                 ? [NSString stringWithFormat:@"测试完成：已抓拍 %ld 张 -> %@", (long)savedCount, destLabel]
-                : @"测试抓拍失败，请检查相机权限";
-            LockGuardAppendEventLog(@"手动测试抓拍", savedCount, destLabel);
+                : [NSString stringWithFormat:@"抓拍失败：%@", errorDetail ?: @"未知原因"];
+            LockGuardAppendEventLog(@"手动测试抓拍", savedCount, savedCount > 0 ? destLabel : (errorDetail ?: @"未知原因"));
             [self showToastMessage:msg];
         }];
     });

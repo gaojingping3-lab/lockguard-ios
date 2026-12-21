@@ -311,6 +311,22 @@
 			<key>PostNotification</key>
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>选择「文件」保存目录（拉起文件）</string>
+			<key>action</key>
+			<string>pickFolderTapped</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>恢复默认保存目录</string>
+			<key>action</key>
+			<string>resetFolderTapped</string>
+		</dict>
 
 		<!-- 4. 拔线、移动与防操作布防 -->
 		<dict>

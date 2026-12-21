@@ -21,6 +21,7 @@
 @property (nonatomic, assign) BOOL activeAllowPermissionPrompt;
 @property (nonatomic, assign) BOOL hasRetriedCurrentBurst;
 @property (nonatomic, assign) CFTimeInterval lastCaptureTime;
+@property (nonatomic, copy) NSString *lastErrorDetail;
 @property (nonatomic, copy) LockGuardCaptureCompletion activeCompletion;
 @property (nonatomic, strong) dispatch_source_t timeoutTimer;
 @end
@@ -51,6 +52,54 @@
     return self;
 }
 
+- (BOOL)ensureCameraPermissionAllowPrompt:(BOOL)allowPrompt errorOut:(NSString **)errorOut {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusAuthorized) {
+        return YES;
+    }
+    if (status == AVAuthorizationStatusDenied) {
+        if (errorOut) *errorOut = @"相机权限已被拒绝，请在设置中允许";
+        return NO;
+    }
+    if (status == AVAuthorizationStatusRestricted) {
+        if (errorOut) *errorOut = @"相机权限受系统限制";
+        return NO;
+    }
+    // AVAuthorizationStatusNotDetermined
+    if (!allowPrompt) {
+        if (errorOut) *errorOut = @"相机尚未授权，请先在设置中点一次测试抓拍";
+        return NO;
+    }
+    __block BOOL granted = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL grantedAccess) {
+        granted = grantedAccess;
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)));
+    if (!granted && errorOut) {
+        *errorOut = @"未授予相机权限";
+    }
+    return granted;
+}
+
+- (AVCaptureDevice *)findFrontCameraDevice {
+    AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                              mediaType:AVMediaTypeVideo
+                                                               position:AVCaptureDevicePositionFront];
+    if (dev) {
+        return dev;
+    }
+    AVCaptureDeviceDiscoverySession *discovery =
+        [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera]
+                                                               mediaType:AVMediaTypeVideo
+                                                                position:AVCaptureDevicePositionFront];
+    if (discovery.devices.firstObject) {
+        return discovery.devices.firstObject;
+    }
+    return [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+}
+
 - (void)captureBurstForReason:(NSString *)reasonTag
                         count:(NSInteger)photoCount
                    intervalMs:(NSInteger)intervalMs
@@ -65,11 +114,14 @@
         dispatch_async(self.captureQueue, ^{
             if (self.isCapturing) {
                 if (completion) {
-                    dispatch_async(dispatch_get_main_queue(), ^{ completion(0); });
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        completion(0, @"正在抓拍中，请稍候");
+                    });
                 }
                 return;
             }
             self.hasRetriedCurrentBurst = NO;
+            self.lastErrorDetail = nil;
             [self beginSessionWithReason:safeReason
                                    count:clampedCount
                              intervalSec:intervalSec
@@ -91,12 +143,15 @@
     if (!self.session || note.object != self.session) {
         return;
     }
+    NSError *err = note.userInfo[AVCaptureSessionErrorKey];
+    NSString *errMsg = err ? [NSString stringWithFormat:@"会话错误(%ld)", (long)err.code] : @"相机会话中断";
+
     dispatch_async(self.captureQueue, ^{
         if (!self.isCapturing) {
             return;
         }
+        self.lastErrorDetail = errMsg;
         if (self.capturedCount == 0 && !self.hasRetriedCurrentBurst) {
-            // Face ID / TrueDepth camera handoff may briefly report busy on iOS 16; retry once cleanly
             self.hasRetriedCurrentBurst = YES;
             NSString *reason = self.activeReasonTag;
             NSInteger count = self.targetCount;
@@ -138,17 +193,24 @@
     self.lastCaptureTime = 0;
     self.activeCompletion = completion;
 
-    LockGuardWriteRuntimeCapturingState(YES);
-
-    AVCaptureDevice *frontCam = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
-                                                                   mediaType:AVMediaTypeVideo
-                                                                    position:AVCaptureDevicePositionFront];
-    if (!frontCam) {
+    // 1. Explicitly check / request camera permission (matching AxsYinCameraRecorder)
+    NSString *permError = nil;
+    if (![self ensureCameraPermissionAllowPrompt:allowPermissionPrompt errorOut:&permError]) {
+        self.lastErrorDetail = permError ?: @"无相机权限";
         [self finishCaptureSession];
         return;
     }
 
-    // Optimize auto-exposure / white balance for dim environments
+    LockGuardWriteRuntimeCapturingState(YES);
+
+    // 2. Locate front camera with fallback discovery
+    AVCaptureDevice *frontCam = [self findFrontCameraDevice];
+    if (!frontCam) {
+        self.lastErrorDetail = @"未找到前置摄像头";
+        [self finishCaptureSession];
+        return;
+    }
+
     @try {
         if ([frontCam lockForConfiguration:nil]) {
             if ([frontCam isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
@@ -165,11 +227,16 @@
     NSError *inputError = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:frontCam error:&inputError];
     if (!input || inputError) {
+        self.lastErrorDetail = inputError
+            ? [NSString stringWithFormat:@"创建相机输入失败(%ld)", (long)inputError.code]
+            : @"无法打开前置摄像头";
         [self finishCaptureSession];
         return;
     }
 
+    // 3. Configure session cleanly without touching audio session (proven pattern from AxsYinCamera)
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
+    session.usesApplicationAudioSession = NO;
     session.automaticallyConfiguresApplicationAudioSession = NO;
     [session beginConfiguration];
     if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
@@ -180,6 +247,7 @@
 
     if (![session canAddInput:input]) {
         [session commitConfiguration];
+        self.lastErrorDetail = @"会话拒绝添加相机输入";
         [self finishCaptureSession];
         return;
     }
@@ -192,6 +260,7 @@
 
     if (![session canAddOutput:output]) {
         [session commitConfiguration];
+        self.lastErrorDetail = @"会话拒绝添加画面输出";
         [self finishCaptureSession];
         return;
     }
@@ -218,12 +287,28 @@
                               (int64_t)(0.2 * NSEC_PER_SEC));
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(timer, ^{
+        if (weakSelf.capturedCount == 0 && weakSelf.lastErrorDetail.length == 0) {
+            weakSelf.lastErrorDetail = @"等待摄像头画面超时";
+        }
         [weakSelf finishCaptureSession];
     });
     self.timeoutTimer = timer;
     dispatch_resume(timer);
 
-    [session startRunning];
+    // Retry startRunning up to 3 times if background camera access handoff is slow
+    BOOL running = NO;
+    for (NSInteger attempt = 0; attempt < 3; attempt++) {
+        [session startRunning];
+        if (session.isRunning) {
+            running = YES;
+            break;
+        }
+        [NSThread sleepForTimeInterval:0.2];
+    }
+    if (!running) {
+        self.lastErrorDetail = @"相机会话启动失败（可能被其他程序占用）";
+        [self finishCaptureSession];
+    }
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output
@@ -233,7 +318,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return;
     }
 
-    // Discard initial warm-up frames (~0.33s at 30fps) so AE/AWB settles cleanly
     if (self.warmupFrames < 10) {
         self.warmupFrames++;
         return;
@@ -300,16 +384,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     [self teardownSessionOnly];
 
     NSInteger saved = self.capturedCount;
+    NSString *errDetail = (saved == 0) ? (self.lastErrorDetail ?: @"未知抓拍错误") : nil;
     LockGuardCaptureCompletion completion = self.activeCompletion;
     self.activeCompletion = nil;
+    self.lastErrorDetail = nil;
     if (completion) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(saved);
+            completion(saved, errDetail);
         });
     }
 }
 
-#pragma mark - Persistence (Files App + Serialized Photos Album + Silent Lockscreen Queue)
+#pragma mark - Persistence (Custom Files Picker Dir / Default Files App / Photos Album)
 
 - (NSString *)buildFilenameForReason:(NSString *)reasonTag index:(NSInteger)index {
     static NSDateFormatter *formatter = nil;
@@ -333,7 +419,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     if (cfg.saveDestination == LockGuardSaveDestinationFiles ||
         cfg.saveDestination == LockGuardSaveDestinationBoth) {
-        [self writeJPEGToFilesApp:jpegData folderName:folderName filename:filename];
+        [self writeJPEGToFilesApp:jpegData
+                 customFolderPath:cfg.customFolderPath
+                       folderName:folderName
+                         filename:filename];
     }
 
     if (cfg.saveDestination == LockGuardSaveDestinationPhotos ||
@@ -345,14 +434,44 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 }
 
-- (void)writeJPEGToFilesApp:(NSData *)jpegData folderName:(NSString *)folderName filename:(NSString *)filename {
+- (void)writeJPEGToFilesApp:(NSData *)jpegData
+           customFolderPath:(NSString *)customFolderPath
+                 folderName:(NSString *)folderName
+                   filename:(NSString *)filename {
     @try {
-        NSString *root = LockGuardFilesAppRoot();
-        NSString *dir = [root stringByAppendingPathComponent:folderName];
         NSFileManager *fm = [NSFileManager defaultManager];
-        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *destPath = [dir stringByAppendingPathComponent:filename];
-        [jpegData writeToFile:destPath options:NSDataWritingAtomic error:nil];
+        NSString *targetDir = nil;
+        if (customFolderPath.length > 0) {
+            BOOL created = [fm createDirectoryAtPath:customFolderPath
+                         withIntermediateDirectories:YES
+                                          attributes:nil
+                                               error:nil];
+            if (created) {
+                targetDir = customFolderPath;
+            }
+        }
+        if (targetDir.length == 0) {
+            NSString *root = LockGuardFilesAppRoot();
+            targetDir = [root stringByAppendingPathComponent:folderName];
+            [fm createDirectoryAtPath:targetDir
+          withIntermediateDirectories:YES
+                           attributes:nil
+                                error:nil];
+        }
+        NSString *destPath = [targetDir stringByAppendingPathComponent:filename];
+        BOOL ok = [jpegData writeToFile:destPath options:NSDataWritingAtomic error:nil];
+        if (!ok && customFolderPath.length > 0) {
+            // Fallback to default Files app directory if custom path is temporarily unwritable
+            NSString *root = LockGuardFilesAppRoot();
+            NSString *fallbackDir = [root stringByAppendingPathComponent:folderName];
+            [fm createDirectoryAtPath:fallbackDir
+          withIntermediateDirectories:YES
+                           attributes:nil
+                                error:nil];
+            [jpegData writeToFile:[fallbackDir stringByAppendingPathComponent:filename]
+                         options:NSDataWritingAtomic
+                           error:nil];
+        }
     } @catch (NSException *exception) {
     }
 }
@@ -437,7 +556,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
         doSave();
     } else if (status == PHAuthorizationStatusNotDetermined && allowPermissionPrompt) {
-        // NEVER pop a permission dialog on the lockscreen; only request when unlocked or testing from Settings
         if (@available(iOS 14.0, *)) {
             [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus newStatus) {
                 if (newStatus == PHAuthorizationStatusAuthorized || newStatus == PHAuthorizationStatusLimited) {

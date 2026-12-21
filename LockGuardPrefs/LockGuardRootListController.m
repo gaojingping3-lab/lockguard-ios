@@ -1,10 +1,12 @@
 #import "LockGuardRootListController.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <Preferences/PSSpecifier.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *const kPrefsDomain = @"com.axs.lockguard";
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.axs.lockguard.plist";
 static NSString *const kEventLogPath = @"/var/mobile/Library/LockGuard.events.plist";
+static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
 
 @implementation LockGuardRootListController
 
@@ -25,6 +27,30 @@ static NSString *const kEventLogPath = @"/var/mobile/Library/LockGuard.events.pl
 
 - (void)dismissKeyboard {
     [self.view endEditing:YES];
+}
+
+- (NSMutableDictionary *)loadMutablePrefs {
+    NSMutableDictionary *settings = [[NSDictionary dictionaryWithContentsOfFile:kPrefsPath] mutableCopy];
+    if (![settings isKindOfClass:[NSMutableDictionary class]]) {
+        settings = [NSMutableDictionary dictionary];
+    }
+    return settings;
+}
+
+- (void)savePrefsDict:(NSDictionary *)settings notification:(NSString *)notif {
+    [settings writeToFile:kPrefsPath atomically:YES];
+
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:kPrefsDomain];
+    [defaults setPersistentDomain:settings forName:kPrefsDomain];
+    [defaults synchronize];
+
+    if (notif.length > 0) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)notif,
+                                             NULL,
+                                             NULL,
+                                             true);
+    }
 }
 
 - (id)readPreferenceValue:(PSSpecifier *)specifier {
@@ -49,29 +75,14 @@ static NSString *const kEventLogPath = @"/var/mobile/Library/LockGuard.events.pl
     if (key.length == 0) {
         return;
     }
-    NSMutableDictionary *settings = [[NSDictionary dictionaryWithContentsOfFile:kPrefsPath] mutableCopy];
-    if (![settings isKindOfClass:[NSMutableDictionary class]]) {
-        settings = [NSMutableDictionary dictionary];
-    }
+    NSMutableDictionary *settings = [self loadMutablePrefs];
     if (value != nil) {
         settings[key] = value;
     } else {
         [settings removeObjectForKey:key];
     }
-    [settings writeToFile:kPrefsPath atomically:YES];
-
-    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:kPrefsDomain];
-    [defaults setPersistentDomain:settings forName:kPrefsDomain];
-    [defaults synchronize];
-
-    NSString *notif = [specifier propertyForKey:@"PostNotification"];
-    if (notif.length > 0) {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)notif,
-                                             NULL,
-                                             NULL,
-                                             true);
-    }
+    NSString *notif = [specifier propertyForKey:@"PostNotification"] ?: kPrefsNotify;
+    [self savePrefsDict:settings notification:notif];
 }
 
 - (void)postDarwinCommand:(NSString *)name {
@@ -81,6 +92,66 @@ static NSString *const kEventLogPath = @"/var/mobile/Library/LockGuard.events.pl
                                          NULL,
                                          true);
 }
+
+#pragma mark - Native Files Folder Picker
+
+- (void)pickFolderTapped {
+    [self.view endEditing:YES];
+    UIDocumentPickerViewController *picker = nil;
+    if (@available(iOS 14.0, *)) {
+        picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    } else {
+        picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"] inMode:UIDocumentPickerModeOpen];
+    }
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    picker.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) {
+        return;
+    }
+    BOOL accessed = [url startAccessingSecurityScopedResource];
+    NSString *path = url.path ?: @"";
+    NSString *display = url.lastPathComponent.length > 0 ? url.lastPathComponent : path;
+    if (accessed) {
+        [url stopAccessingSecurityScopedResource];
+    }
+
+    if (path.length == 0) {
+        return;
+    }
+
+    NSMutableDictionary *settings = [self loadMutablePrefs];
+    settings[@"customFolderPath"] = path;
+    settings[@"customFolderDisplay"] = display;
+    [self savePrefsDict:settings notification:kPrefsNotify];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已设置保存位置"
+                                                                   message:[NSString stringWithFormat:@"抓取的照片将保存到文件夹：\n%@\n\n路径：\n%@", display, path]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)resetFolderTapped {
+    [self.view endEditing:YES];
+    NSMutableDictionary *settings = [self loadMutablePrefs];
+    [settings removeObjectForKey:@"customFolderPath"];
+    [settings removeObjectForKey:@"customFolderDisplay"];
+    [self savePrefsDict:settings notification:kPrefsNotify];
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已恢复默认位置"
+                                                                   message:@"照片将保存到「我的 iPhone」下你设置的文件夹名（默认：防盗抓拍）。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - Test & Log Actions
 
 - (void)testCaptureTapped {
     [self.view endEditing:YES];

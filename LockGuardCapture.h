@@ -1,6 +1,6 @@
 #import <Foundation/Foundation.h>
 
-typedef void (^LockGuardCaptureCompletion)(NSInteger savedCount);
+typedef void (^LockGuardCaptureCompletion)(NSInteger savedCount, NSString *errorDetail);
 
 @interface LockGuardCapture : NSObject
 

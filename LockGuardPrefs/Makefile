@@ -10,7 +10,7 @@ BUNDLE_NAME := LockGuardPrefs
 LockGuardPrefs_FILES := LockGuardRootListController.m
 LockGuardPrefs_CFLAGS := -fobjc-arc -Wno-error=deprecated-declarations
 LockGuardPrefs_INSTALL_PATH := /Library/PreferenceBundles
-LockGuardPrefs_FRAMEWORKS := UIKit Foundation
+LockGuardPrefs_FRAMEWORKS := UIKit Foundation UniformTypeIdentifiers
 LockGuardPrefs_PRIVATE_FRAMEWORKS := Preferences
 
 include $(THEOS_MAKE_PATH)/bundle.mk

@@ -131,6 +131,8 @@ NSString *LockGuardFilesAppRoot(void) {
 @property (nonatomic, assign, readwrite) NSInteger captureCooldownSec;
 @property (nonatomic, assign, readwrite) LockGuardSaveDestination saveDestination;
 @property (nonatomic, copy, readwrite) NSString *folderName;
+@property (nonatomic, copy, readwrite) NSString *customFolderPath;
+@property (nonatomic, copy, readwrite) NSString *customFolderDisplay;
 @property (nonatomic, assign, readwrite) BOOL unlockSummaryEnabled;
 @property (nonatomic, assign, readwrite) BOOL alarmArmedPref;
 @property (nonatomic, assign, readwrite) BOOL autoArmOnChargeLock;
@@ -200,6 +202,13 @@ static NSInteger lg_int(NSDictionary *d, NSString *key, NSInteger def, NSInteger
     rawFolder = [rawFolder stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     rawFolder = [rawFolder stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
     self.folderName = (rawFolder.length > 0) ? rawFolder : @"防盗抓拍";
+
+    NSString *rawCustomPath = [d[@"customFolderPath"] isKindOfClass:[NSString class]] ? d[@"customFolderPath"] : @"";
+    rawCustomPath = [rawCustomPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    self.customFolderPath = rawCustomPath;
+
+    NSString *rawCustomDisplay = [d[@"customFolderDisplay"] isKindOfClass:[NSString class]] ? d[@"customFolderDisplay"] : @"";
+    self.customFolderDisplay = (rawCustomDisplay.length > 0) ? rawCustomDisplay : rawCustomPath.lastPathComponent;
 
     self.unlockSummaryEnabled = lg_bool(d, @"unlockSummaryEnabled", YES);
 

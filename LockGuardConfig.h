@@ -48,6 +48,8 @@ void LockGuardAppendEventLog(NSString *reasonTitle, NSInteger photoCount, NSStri
 @property (nonatomic, assign, readonly) NSInteger captureCooldownSec;
 @property (nonatomic, assign, readonly) LockGuardSaveDestination saveDestination;
 @property (nonatomic, copy, readonly) NSString *folderName;
+@property (nonatomic, copy, readonly) NSString *customFolderPath;
+@property (nonatomic, copy, readonly) NSString *customFolderDisplay;
 @property (nonatomic, assign, readonly) BOOL unlockSummaryEnabled;
 
 // Anti-Theft Arming & Alarm
