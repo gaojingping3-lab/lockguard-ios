@@ -300,7 +300,10 @@ static void LockGuardInit(void) {
     @autoreleasepool {
         NSString *procName = [NSProcessInfo processInfo].processName;
         if ([procName isEqualToString:@"mediaserverd"] || [procName isEqualToString:@"cameracaptured"]) {
-            [[LockGuardDaemonHook sharedHook] install];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                [[LockGuardDaemonHook sharedHook] install];
+            });
             return;
         }
         if ([procName isEqualToString:@"SpringBoard"]) {

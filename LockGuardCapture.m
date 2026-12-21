@@ -48,6 +48,10 @@
                                                  selector:@selector(handleSessionRuntimeError:)
                                                      name:AVCaptureSessionRuntimeErrorNotification
                                                    object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleSessionWasInterrupted:)
+                                                     name:AVCaptureSessionWasInterruptedNotification
+                                                   object:nil];
     }
     return self;
 }
@@ -137,6 +141,19 @@
     } else {
         startBlock();
     }
+}
+
+- (void)handleSessionWasInterrupted:(NSNotification *)note {
+    if (!self.session || note.object != self.session) {
+        return;
+    }
+    NSNumber *reasonNum = note.userInfo[AVCaptureSessionInterruptionReasonKey];
+    NSInteger reasonCode = reasonNum ? [reasonNum integerValue] : -1;
+    dispatch_async(self.captureQueue, ^{
+        if (self.isCapturing && self.lastErrorDetail.length == 0) {
+            self.lastErrorDetail = [NSString stringWithFormat:@"相机会话被系统中断(reason=%ld)", (long)reasonCode];
+        }
+    });
 }
 
 - (void)handleSessionRuntimeError:(NSNotification *)note {
@@ -239,10 +256,10 @@
     session.usesApplicationAudioSession = NO;
     session.automaticallyConfiguresApplicationAudioSession = NO;
     [session beginConfiguration];
-    if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
-        session.sessionPreset = AVCaptureSessionPreset1280x720;
-    } else if ([session canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
+    if ([session canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
         session.sessionPreset = AVCaptureSessionPresetPhoto;
+    } else if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+        session.sessionPreset = AVCaptureSessionPreset1280x720;
     }
 
     if (![session canAddInput:input]) {
@@ -295,6 +312,9 @@
     self.timeoutTimer = timer;
     dispatch_resume(timer);
 
+    // Brief pause so mediaserverd/cameracaptured observes updated capturing state
+    [NSThread sleepForTimeInterval:0.12];
+
     // Retry startRunning up to 3 times if background camera access handoff is slow
     BOOL running = NO;
     for (NSInteger attempt = 0; attempt < 3; attempt++) {
@@ -303,10 +323,12 @@
             running = YES;
             break;
         }
-        [NSThread sleepForTimeInterval:0.2];
+        [NSThread sleepForTimeInterval:0.35];
     }
     if (!running) {
-        self.lastErrorDetail = @"相机会话启动失败（可能被其他程序占用）";
+        if (self.lastErrorDetail.length == 0) {
+            self.lastErrorDetail = @"相机会话启动失败，请执行用户空间重启后重试";
+        }
         [self finishCaptureSession];
     }
 }
