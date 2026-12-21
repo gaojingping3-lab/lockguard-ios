@@ -1,21 +1,22 @@
 #import "LockGuardCapture.h"
 #import "LockGuardConfig.h"
 #import <AVFoundation/AVFoundation.h>
-#import <CoreImage/CoreImage.h>
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 
 @interface LockGuardCapture () <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, strong) dispatch_queue_t captureQueue;
+@property (nonatomic, strong) dispatch_queue_t sampleBufferQueue;
 @property (nonatomic, strong) dispatch_queue_t photosSaveQueue;
 @property (nonatomic, strong) AVCaptureSession *session;
-@property (nonatomic, strong) CIContext *ciContext;
+@property (nonatomic, strong) AVCaptureVideoDataOutput *videoOutput;
 @property (nonatomic, assign, readwrite) BOOL isCapturing;
+@property (atomic, assign) BOOL acceptingFrames;
 
 @property (nonatomic, copy) NSString *activeReasonTag;
 @property (nonatomic, assign) NSInteger targetCount;
-@property (nonatomic, assign) NSInteger capturedCount;
+@property (atomic, assign) NSInteger capturedCount;
 @property (nonatomic, assign) NSInteger warmupFrames;
 @property (nonatomic, assign) NSTimeInterval intervalSeconds;
 @property (nonatomic, assign) BOOL activeAllowPermissionPrompt;
@@ -41,8 +42,8 @@
     self = [super init];
     if (self) {
         _captureQueue = dispatch_queue_create("com.axs.lockguard.capture", DISPATCH_QUEUE_SERIAL);
+        _sampleBufferQueue = dispatch_queue_create("com.axs.lockguard.frames", DISPATCH_QUEUE_SERIAL);
         _photosSaveQueue = dispatch_queue_create("com.axs.lockguard.photos", DISPATCH_QUEUE_SERIAL);
-        _ciContext = [CIContext contextWithOptions:nil];
 
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(handleSessionRuntimeError:)
@@ -256,10 +257,12 @@
     session.usesApplicationAudioSession = NO;
     session.automaticallyConfiguresApplicationAudioSession = NO;
     [session beginConfiguration];
-    if ([session canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
-        session.sessionPreset = AVCaptureSessionPresetPhoto;
-    } else if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+    if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
         session.sessionPreset = AVCaptureSessionPreset1280x720;
+    } else if ([session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+        session.sessionPreset = AVCaptureSessionPreset640x480;
+    } else if ([session canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
+        session.sessionPreset = AVCaptureSessionPresetPhoto;
     }
 
     if (![session canAddInput:input]) {
@@ -273,7 +276,7 @@
     AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
     output.alwaysDiscardsLateVideoFrames = YES;
     output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
-    [output setSampleBufferDelegate:self queue:self.captureQueue];
+    [output setSampleBufferDelegate:self queue:self.sampleBufferQueue];
 
     if (![session canAddOutput:output]) {
         [session commitConfiguration];
@@ -294,7 +297,9 @@
     }
 
     [session commitConfiguration];
+    self.videoOutput = output;
     self.session = session;
+    self.acceptingFrames = YES;
 
     NSTimeInterval maxWait = MAX(8.0, (double)count * intervalSec + 6.0);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.captureQueue);
@@ -336,7 +341,7 @@
 - (void)captureOutput:(AVCaptureOutput *)output
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
-    if (!self.isCapturing) {
+    if (!self.acceptingFrames) {
         return;
     }
 
@@ -356,16 +361,31 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 
     @autoreleasepool {
-        CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-        CGRect rect = ciImage.extent;
-        CGImageRef cgImage = [self.ciContext createCGImage:ciImage fromRect:rect];
-        if (!cgImage) {
-            return;
+        NSData *jpegData = nil;
+        CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        void *baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
+        size_t width = CVPixelBufferGetWidth(pixelBuffer);
+        size_t height = CVPixelBufferGetHeight(pixelBuffer);
+        size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
+        if (baseAddress && width > 0 && height > 0 && bytesPerRow >= width * 4) {
+            CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+            CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
+            CGContextRef ctx = CGBitmapContextCreate(baseAddress, width, height, 8, bytesPerRow, colorSpace, bitmapInfo);
+            if (ctx) {
+                CGImageRef cgImage = CGBitmapContextCreateImage(ctx);
+                if (cgImage) {
+                    UIImage *uiImage = [UIImage imageWithCGImage:cgImage];
+                    jpegData = UIImageJPEGRepresentation(uiImage, 0.85);
+                    CGImageRelease(cgImage);
+                }
+                CGContextRelease(ctx);
+            }
+            if (colorSpace) {
+                CGColorSpaceRelease(colorSpace);
+            }
         }
-        UIImage *uiImage = [UIImage imageWithCGImage:cgImage];
-        CGImageRelease(cgImage);
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 
-        NSData *jpegData = UIImageJPEGRepresentation(uiImage, 0.88);
         if (jpegData.length > 0) {
             self.capturedCount++;
             self.lastCaptureTime = now;
@@ -377,14 +397,24 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 
     if (self.capturedCount >= self.targetCount) {
-        [self finishCaptureSession];
+        self.acceptingFrames = NO;
+        dispatch_async(self.captureQueue, ^{
+            [self finishCaptureSession];
+        });
     }
 }
 
 - (void)teardownSessionOnly {
+    self.acceptingFrames = NO;
+
     if (self.timeoutTimer) {
         dispatch_source_cancel(self.timeoutTimer);
         self.timeoutTimer = nil;
+    }
+
+    if (self.videoOutput) {
+        [self.videoOutput setSampleBufferDelegate:nil queue:NULL];
+        self.videoOutput = nil;
     }
 
     if (self.session) {
