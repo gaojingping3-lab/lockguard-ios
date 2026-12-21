@@ -1,0 +1,9 @@
+Package: com.axs.lockguard
+Name: LockGuard 锁屏守护
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Rootless iOS 16+ 防盗抓拍与警报插件：支持面容识别失败/错密自动静默抓拍（可存文件或相册）、拔线与移动报警、解锁自动撤防与极简摘要提醒。
+Maintainer: LockGuard
+Author: LockGuard
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), preferenceloader
