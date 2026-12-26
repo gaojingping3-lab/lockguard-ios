@@ -1,5 +1,7 @@
 #import "LockGuardRootListController.h"
+#import "LockGuardVaultController.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #import <Preferences/PSSpecifier.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -37,6 +39,50 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
     return settings;
 }
 
+- (BOOL)isBiometricPrefsProtectionEnabled {
+    NSDictionary *settings = [self loadMutablePrefs];
+    id val = settings[@"biometricProtectPrefs"];
+    return val ? [val boolValue] : YES;
+}
+
+- (void)authenticateBiometricsOnlyWithReason:(NSString *)reason
+                                  completion:(void (^)(BOOL success, NSString *errorMsg))completion {
+    LAContext *ctx = [[LAContext alloc] init];
+    // Hide the "Enter Password" fallback button completely
+    ctx.localizedFallbackTitle = @"";
+
+    NSError *canEvalErr = nil;
+    if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&canEvalErr]) {
+        NSString *msg = canEvalErr.localizedDescription.length > 0
+            ? canEvalErr.localizedDescription
+            : @"当前设备未启用面容 ID / 触控 ID，无法通过生物识别验证。";
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, msg);
+            });
+        }
+        return;
+    }
+
+    [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
+        localizedReason:(reason.length > 0 ? reason : @"请验证面容 ID 以继续")
+                  reply:^(BOOL success, NSError * _Nullable error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(success, error.localizedDescription);
+            }
+        });
+    }];
+}
+
+- (void)showAlertTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)savePrefsDict:(NSDictionary *)settings notification:(NSString *)notif {
     [settings writeToFile:kPrefsPath atomically:YES];
 
@@ -70,7 +116,7 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
     return [specifier propertyForKey:@"default"];
 }
 
-- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+- (void)applyPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
     if (key.length == 0) {
         return;
@@ -85,12 +131,57 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
     [self savePrefsDict:settings notification:notif];
 }
 
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length == 0) {
+        return;
+    }
+
+    // Protect disabling core security switches with Face-ID-only authentication
+    BOOL isProtectedDisable = ([self isBiometricPrefsProtectionEnabled] &&
+                               [value isKindOfClass:[NSNumber class]] &&
+                               ![value boolValue] &&
+                               ([key isEqualToString:@"enabled"] ||
+                                [key isEqualToString:@"passcodeUnlockVideoEnabled"] ||
+                                [key isEqualToString:@"biometricProtectPrefs"]));
+
+    if (isProtectedDisable) {
+        [self authenticateBiometricsOnlyWithReason:@"关闭核心防盗保护需要验证面容 ID"
+                                        completion:^(BOOL success, NSString *errorMsg) {
+            if (success) {
+                [self applyPreferenceValue:value specifier:specifier];
+            } else {
+                [self reloadSpecifier:specifier animated:YES];
+            }
+        }];
+        return;
+    }
+
+    [self applyPreferenceValue:value specifier:specifier];
+}
+
 - (void)postDarwinCommand:(NSString *)name {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          (__bridge CFStringRef)name,
                                          NULL,
                                          NULL,
                                          true);
+}
+
+#pragma mark - Biometric-Only Evidence Vault
+
+- (void)openVaultTapped {
+    [self.view endEditing:YES];
+    [self authenticateBiometricsOnlyWithReason:@"查看 LockGuard 证据保险箱需要验证面容 ID（禁止密码回退）"
+                                    completion:^(BOOL success, NSString *errorMsg) {
+        if (success) {
+            LockGuardVaultController *vc = [[LockGuardVaultController alloc] init];
+            [self.navigationController pushViewController:vc animated:YES];
+        } else {
+            [self showAlertTitle:@"验证未通过"
+                         message:@"证据保险箱仅允许本人通过面容 ID 打开，无法使用锁屏密码替代。"];
+        }
+    }];
 }
 
 #pragma mark - Native Files Folder Picker
@@ -130,11 +221,8 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
     settings[@"customFolderDisplay"] = display;
     [self savePrefsDict:settings notification:kPrefsNotify];
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已设置保存位置"
-                                                                   message:[NSString stringWithFormat:@"抓取的照片将保存到文件夹：\n%@\n\n路径：\n%@", display, path]
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self showAlertTitle:@"已设置保存位置"
+                 message:[NSString stringWithFormat:@"抓取的照片将保存到文件夹：\n%@\n\n路径：\n%@", display, path]];
 }
 
 - (void)resetFolderTapped {
@@ -144,11 +232,8 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
     [settings removeObjectForKey:@"customFolderDisplay"];
     [self savePrefsDict:settings notification:kPrefsNotify];
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已恢复默认位置"
-                                                                   message:@"照片将保存到「我的 iPhone」下你设置的文件夹名（默认：防盗抓拍）。"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self showAlertTitle:@"已恢复默认位置"
+                 message:@"照片将保存到「我的 iPhone」下你设置的文件夹名（默认：防盗抓拍）。"];
 }
 
 #pragma mark - Test & Log Actions
@@ -156,6 +241,11 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
 - (void)testCaptureTapped {
     [self.view endEditing:YES];
     [self postDarwinCommand:@"com.axs.lockguard.cmd.testCapture"];
+}
+
+- (void)testVideoTapped {
+    [self.view endEditing:YES];
+    [self postDarwinCommand:@"com.axs.lockguard.cmd.testVideo"];
 }
 
 - (void)testAlarmTapped {
@@ -166,11 +256,8 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
 - (void)flushPendingTapped {
     [self.view endEditing:YES];
     [self postDarwinCommand:@"com.axs.lockguard.cmd.flushPending"];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已发送补传指令"
-                                                                   message:@"如有锁屏期间暂存的待写入相册照片，将立即补传至指定相簿。"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self showAlertTitle:@"已发送补传指令"
+                 message:@"如有锁屏期间暂存的待写入相册照片，将立即补传至指定相簿。"];
 }
 
 - (void)viewEventLogTapped {
@@ -198,21 +285,28 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
         message = [lines componentsJoinedByString:@"\n"];
     }
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"最近拦截记录"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self showAlertTitle:@"最近拦截记录" message:message];
 }
 
 - (void)clearEventLogTapped {
     [self.view endEditing:YES];
-    [[NSFileManager defaultManager] removeItemAtPath:kEventLogPath error:nil];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"已清空"
-                                                                   message:@"拦截记录已全部清除。"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    void (^doClear)(void) = ^{
+        [[NSFileManager defaultManager] removeItemAtPath:kEventLogPath error:nil];
+        [self showAlertTitle:@"已清空" message:@"拦截记录已全部清除。"];
+    };
+
+    if ([self isBiometricPrefsProtectionEnabled]) {
+        [self authenticateBiometricsOnlyWithReason:@"清空拦截记录需要验证面容 ID"
+                                        completion:^(BOOL success, NSString *errorMsg) {
+            if (success) {
+                doClear();
+            } else {
+                [self showAlertTitle:@"验证未通过" message:@"仅本人通过面容 ID 才能清空记录。"];
+            }
+        }];
+    } else {
+        doClear();
+    }
 }
 
 @end

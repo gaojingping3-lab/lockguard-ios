@@ -1,9 +1,12 @@
 #import "LockGuardCapture.h"
 #import "LockGuardConfig.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#include <sys/stat.h>
 
 @interface LockGuardCapture () <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, strong) dispatch_queue_t captureQueue;
@@ -11,9 +14,11 @@
 @property (nonatomic, strong) dispatch_queue_t photosSaveQueue;
 @property (nonatomic, strong) AVCaptureSession *session;
 @property (nonatomic, strong) AVCaptureVideoDataOutput *videoOutput;
-@property (nonatomic, assign, readwrite) BOOL isCapturing;
+@property (atomic, assign, readwrite) BOOL isCapturing;
+@property (atomic, assign, readwrite) BOOL isRecordingVideo;
 @property (atomic, assign) BOOL acceptingFrames;
 
+// Photo burst state
 @property (nonatomic, copy) NSString *activeReasonTag;
 @property (nonatomic, assign) NSInteger targetCount;
 @property (atomic, assign) NSInteger capturedCount;
@@ -25,6 +30,17 @@
 @property (nonatomic, copy) NSString *lastErrorDetail;
 @property (nonatomic, copy) LockGuardCaptureCompletion activeCompletion;
 @property (nonatomic, strong) dispatch_source_t timeoutTimer;
+
+// Silent H.264 video state
+@property (nonatomic, strong) AVAssetWriter *assetWriter;
+@property (nonatomic, strong) AVAssetWriterInput *writerInput;
+@property (nonatomic, copy) NSString *videoOutputPath;
+@property (nonatomic, assign) NSInteger targetVideoDurationSec;
+@property (nonatomic, assign) BOOL writerSessionStarted;
+@property (nonatomic, assign) CFTimeInterval videoStartMediaTime;
+@property (nonatomic, assign) NSInteger appendedVideoFrames;
+@property (nonatomic, assign) BOOL videoInterrupted;
+@property (nonatomic, copy) LockGuardVideoCompletion activeVideoCompletion;
 @end
 
 @implementation LockGuardCapture
@@ -57,6 +73,14 @@
     return self;
 }
 
+- (void)notifyCaptureActiveChanged:(BOOL)active {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kLockGuardCaptureActiveChangedNotification
+                                                            object:self
+                                                          userInfo:@{@"active": @(active)}];
+    });
+}
+
 - (BOOL)ensureCameraPermissionAllowPrompt:(BOOL)allowPrompt errorOut:(NSString **)errorOut {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (status == AVAuthorizationStatusAuthorized) {
@@ -70,7 +94,6 @@
         if (errorOut) *errorOut = @"相机权限受系统限制";
         return NO;
     }
-    // AVAuthorizationStatusNotDetermined
     if (!allowPrompt) {
         if (errorOut) *errorOut = @"相机尚未授权，请先在设置中点一次测试抓拍";
         return NO;
@@ -105,6 +128,8 @@
     return [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
 }
 
+#pragma mark - Photo Burst Capture
+
 - (void)captureBurstForReason:(NSString *)reasonTag
                         count:(NSInteger)photoCount
                    intervalMs:(NSInteger)intervalMs
@@ -120,7 +145,7 @@
             if (self.isCapturing) {
                 if (completion) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        completion(0, @"正在抓拍中，请稍候");
+                        completion(0, self.isRecordingVideo ? @"正在静默录像中，跳过拍照" : @"正在抓拍中，请稍候");
                     });
                 }
                 return;
@@ -144,6 +169,57 @@
     }
 }
 
+#pragma mark - Silent 720p H.264 Video Recording (Preempts Photo Burst)
+
+- (void)recordSilentVideoToPath:(NSString *)outputPath
+                    durationSec:(NSInteger)durationSec
+                      reasonTag:(NSString *)reasonTag
+          allowPermissionPrompt:(BOOL)allowPermissionPrompt
+                     completion:(LockGuardVideoCompletion)completion {
+    if (outputPath.length == 0) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, 0.0, @"无效的录像输出路径");
+            });
+        }
+        return;
+    }
+    NSInteger clampedDuration = MAX(5, MIN(60, durationSec));
+    NSString *safeReason = (reasonTag.length > 0) ? reasonTag : @"PasscodeUnlock";
+
+    dispatch_async(self.captureQueue, ^{
+        if (self.isRecordingVideo) {
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, 0.0, @"已在录制静默视频");
+                });
+            }
+            return;
+        }
+
+        // Preempt an active photo burst so suspicious-passcode video is never dropped
+        if (self.isCapturing && !self.isRecordingVideo) {
+            [self finishCaptureSession];
+            [NSThread sleepForTimeInterval:0.15];
+        }
+
+        [self beginVideoSessionToPath:outputPath
+                          durationSec:clampedDuration
+                            reasonTag:safeReason
+                allowPermissionPrompt:allowPermissionPrompt
+                           completion:completion];
+    });
+}
+
+- (void)stopVideoRecordingIfActive {
+    dispatch_async(self.captureQueue, ^{
+        if (self.isCapturing && self.isRecordingVideo) {
+            self.videoInterrupted = YES;
+            [self finishVideoSessionWithReason:@"会话结束，已保存"];
+        }
+    });
+}
+
 - (void)handleSessionWasInterrupted:(NSNotification *)note {
     if (!self.session || note.object != self.session) {
         return;
@@ -151,7 +227,15 @@
     NSNumber *reasonNum = note.userInfo[AVCaptureSessionInterruptionReasonKey];
     NSInteger reasonCode = reasonNum ? [reasonNum integerValue] : -1;
     dispatch_async(self.captureQueue, ^{
-        if (self.isCapturing && self.lastErrorDetail.length == 0) {
+        if (!self.isCapturing) {
+            return;
+        }
+        if (self.isRecordingVideo) {
+            self.videoInterrupted = YES;
+            [self finishVideoSessionWithReason:[NSString stringWithFormat:@"被系统中断(reason=%ld)，已封口保存", (long)reasonCode]];
+            return;
+        }
+        if (self.lastErrorDetail.length == 0) {
             self.lastErrorDetail = [NSString stringWithFormat:@"相机会话被系统中断(reason=%ld)", (long)reasonCode];
         }
     });
@@ -168,6 +252,11 @@
         if (!self.isCapturing) {
             return;
         }
+        if (self.isRecordingVideo) {
+            self.videoInterrupted = YES;
+            [self finishVideoSessionWithReason:[NSString stringWithFormat:@"%@，已封口保存", errMsg]];
+            return;
+        }
         self.lastErrorDetail = errMsg;
         if (self.capturedCount == 0 && !self.hasRetriedCurrentBurst) {
             self.hasRetriedCurrentBurst = YES;
@@ -179,6 +268,7 @@
 
             [self teardownSessionOnly];
             self.isCapturing = NO;
+            [self notifyCaptureActiveChanged:NO];
 
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
                            self.captureQueue, ^{
@@ -196,37 +286,11 @@
     });
 }
 
-- (void)beginSessionWithReason:(NSString *)reasonTag
-                         count:(NSInteger)count
-                   intervalSec:(NSTimeInterval)intervalSec
-         allowPermissionPrompt:(BOOL)allowPermissionPrompt
-                    completion:(LockGuardCaptureCompletion)completion {
-    self.isCapturing = YES;
-    self.activeReasonTag = reasonTag;
-    self.targetCount = count;
-    self.capturedCount = 0;
-    self.warmupFrames = 0;
-    self.intervalSeconds = intervalSec;
-    self.activeAllowPermissionPrompt = allowPermissionPrompt;
-    self.lastCaptureTime = 0;
-    self.activeCompletion = completion;
-
-    // 1. Explicitly check / request camera permission (matching AxsYinCameraRecorder)
-    NSString *permError = nil;
-    if (![self ensureCameraPermissionAllowPrompt:allowPermissionPrompt errorOut:&permError]) {
-        self.lastErrorDetail = permError ?: @"无相机权限";
-        [self finishCaptureSession];
-        return;
-    }
-
-    LockGuardWriteRuntimeCapturingState(YES);
-
-    // 2. Locate front camera with fallback discovery
+- (AVCaptureSession *)buildConfiguredFrontCameraSessionForVideo:(BOOL)forVideo errorOut:(NSString **)errorOut {
     AVCaptureDevice *frontCam = [self findFrontCameraDevice];
     if (!frontCam) {
-        self.lastErrorDetail = @"未找到前置摄像头";
-        [self finishCaptureSession];
-        return;
+        if (errorOut) *errorOut = @"未找到前置摄像头";
+        return nil;
     }
 
     @try {
@@ -245,14 +309,15 @@
     NSError *inputError = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:frontCam error:&inputError];
     if (!input || inputError) {
-        self.lastErrorDetail = inputError
-            ? [NSString stringWithFormat:@"创建相机输入失败(%ld)", (long)inputError.code]
-            : @"无法打开前置摄像头";
-        [self finishCaptureSession];
-        return;
+        if (errorOut) {
+            *errorOut = inputError
+                ? [NSString stringWithFormat:@"创建相机输入失败(%ld)", (long)inputError.code]
+                : @"无法打开前置摄像头";
+        }
+        return nil;
     }
 
-    // 3. Configure session cleanly without touching audio session (proven pattern from AxsYinCamera)
+    // Never touch application audio session (iOS 17 SpringBoard stability invariant)
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
     session.usesApplicationAudioSession = NO;
     session.automaticallyConfiguresApplicationAudioSession = NO;
@@ -261,28 +326,34 @@
         session.sessionPreset = AVCaptureSessionPreset1280x720;
     } else if ([session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
         session.sessionPreset = AVCaptureSessionPreset640x480;
-    } else if ([session canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
+    } else if (!forVideo && [session canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
         session.sessionPreset = AVCaptureSessionPresetPhoto;
     }
 
     if (![session canAddInput:input]) {
         [session commitConfiguration];
-        self.lastErrorDetail = @"会话拒绝添加相机输入";
-        [self finishCaptureSession];
-        return;
+        if (errorOut) *errorOut = @"会话拒绝添加相机输入";
+        return nil;
     }
     [session addInput:input];
 
     AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
     output.alwaysDiscardsLateVideoFrames = YES;
-    output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+    if (forVideo) {
+        output.videoSettings = @{
+            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        };
+    } else {
+        output.videoSettings = @{
+            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+        };
+    }
     [output setSampleBufferDelegate:self queue:self.sampleBufferQueue];
 
     if (![session canAddOutput:output]) {
         [session commitConfiguration];
-        self.lastErrorDetail = @"会话拒绝添加画面输出";
-        [self finishCaptureSession];
-        return;
+        if (errorOut) *errorOut = @"会话拒绝添加画面输出";
+        return nil;
     }
     [session addOutput:output];
 
@@ -299,6 +370,43 @@
     [session commitConfiguration];
     self.videoOutput = output;
     self.session = session;
+    return session;
+}
+
+- (void)beginSessionWithReason:(NSString *)reasonTag
+                         count:(NSInteger)count
+                   intervalSec:(NSTimeInterval)intervalSec
+         allowPermissionPrompt:(BOOL)allowPermissionPrompt
+                    completion:(LockGuardCaptureCompletion)completion {
+    self.isCapturing = YES;
+    self.isRecordingVideo = NO;
+    self.activeReasonTag = reasonTag;
+    self.targetCount = count;
+    self.capturedCount = 0;
+    self.warmupFrames = 0;
+    self.intervalSeconds = intervalSec;
+    self.activeAllowPermissionPrompt = allowPermissionPrompt;
+    self.lastCaptureTime = 0;
+    self.activeCompletion = completion;
+    [self notifyCaptureActiveChanged:YES];
+
+    NSString *permError = nil;
+    if (![self ensureCameraPermissionAllowPrompt:allowPermissionPrompt errorOut:&permError]) {
+        self.lastErrorDetail = permError ?: @"无相机权限";
+        [self finishCaptureSession];
+        return;
+    }
+
+    LockGuardWriteRuntimeCapturingState(YES);
+
+    NSString *sessionError = nil;
+    AVCaptureSession *session = [self buildConfiguredFrontCameraSessionForVideo:NO errorOut:&sessionError];
+    if (!session) {
+        self.lastErrorDetail = sessionError ?: @"创建相机会话失败";
+        [self finishCaptureSession];
+        return;
+    }
+
     self.acceptingFrames = YES;
 
     NSTimeInterval maxWait = MAX(8.0, (double)count * intervalSec + 6.0);
@@ -317,10 +425,8 @@
     self.timeoutTimer = timer;
     dispatch_resume(timer);
 
-    // Brief pause so mediaserverd/cameracaptured observes updated capturing state
     [NSThread sleepForTimeInterval:0.12];
 
-    // Retry startRunning up to 3 times if background camera access handoff is slow
     BOOL running = NO;
     for (NSInteger attempt = 0; attempt < 3; attempt++) {
         [session startRunning];
@@ -338,10 +444,139 @@
     }
 }
 
+- (void)beginVideoSessionToPath:(NSString *)outputPath
+                    durationSec:(NSInteger)durationSec
+                      reasonTag:(NSString *)reasonTag
+          allowPermissionPrompt:(BOOL)allowPermissionPrompt
+                     completion:(LockGuardVideoCompletion)completion {
+    self.isCapturing = YES;
+    self.isRecordingVideo = YES;
+    self.activeReasonTag = reasonTag;
+    self.videoOutputPath = outputPath;
+    self.targetVideoDurationSec = durationSec;
+    self.warmupFrames = 0;
+    self.writerSessionStarted = NO;
+    self.videoStartMediaTime = 0;
+    self.appendedVideoFrames = 0;
+    self.videoInterrupted = NO;
+    self.activeVideoCompletion = completion;
+    self.lastErrorDetail = nil;
+    [self notifyCaptureActiveChanged:YES];
+
+    NSString *permError = nil;
+    if (![self ensureCameraPermissionAllowPrompt:allowPermissionPrompt errorOut:&permError]) {
+        self.lastErrorDetail = permError ?: @"无相机权限";
+        [self finishVideoSessionWithReason:self.lastErrorDetail];
+        return;
+    }
+
+    LockGuardWriteRuntimeCapturingState(YES);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[outputPath stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:nil];
+    if ([fm fileExistsAtPath:outputPath]) {
+        [fm removeItemAtPath:outputPath error:nil];
+    }
+
+    NSError *writerErr = nil;
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:outputPath]
+                                                     fileType:AVFileTypeMPEG4
+                                                        error:&writerErr];
+    if (!writer || writerErr) {
+        self.lastErrorDetail = writerErr
+            ? [NSString stringWithFormat:@"创建录像写入器失败(%ld)", (long)writerErr.code]
+            : @"创建录像写入器失败";
+        [self finishVideoSessionWithReason:self.lastErrorDetail];
+        return;
+    }
+
+    NSDictionary *videoSettings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(720),
+        AVVideoHeightKey: @(1280),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(1800000),
+            AVVideoMaxKeyFrameIntervalKey: @(30),
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
+        },
+    };
+    AVAssetWriterInput *writerInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                                         outputSettings:videoSettings];
+    writerInput.expectsMediaDataInRealTime = YES;
+
+    if (![writer canAddInput:writerInput]) {
+        self.lastErrorDetail = @"录像写入器拒绝添加视频轨";
+        [self finishVideoSessionWithReason:self.lastErrorDetail];
+        return;
+    }
+    [writer addInput:writerInput];
+
+    if (![writer startWriting]) {
+        self.lastErrorDetail = writer.error
+            ? [NSString stringWithFormat:@"启动录像写入失败(%ld)", (long)writer.error.code]
+            : @"启动录像写入失败";
+        [self finishVideoSessionWithReason:self.lastErrorDetail];
+        return;
+    }
+
+    self.assetWriter = writer;
+    self.writerInput = writerInput;
+
+    NSString *sessionError = nil;
+    AVCaptureSession *session = [self buildConfiguredFrontCameraSessionForVideo:YES errorOut:&sessionError];
+    if (!session) {
+        self.lastErrorDetail = sessionError ?: @"创建录像会话失败";
+        [self finishVideoSessionWithReason:self.lastErrorDetail];
+        return;
+    }
+
+    self.acceptingFrames = YES;
+
+    // Hard timeout slightly above target duration in case frames stall
+    NSTimeInterval maxWait = (double)durationSec + 5.0;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.captureQueue);
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(maxWait * NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER,
+                              (int64_t)(0.2 * NSEC_PER_SEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf finishVideoSessionWithReason:nil];
+    });
+    self.timeoutTimer = timer;
+    dispatch_resume(timer);
+
+    [NSThread sleepForTimeInterval:0.12];
+
+    BOOL running = NO;
+    for (NSInteger attempt = 0; attempt < 3; attempt++) {
+        [session startRunning];
+        if (session.isRunning) {
+            running = YES;
+            break;
+        }
+        [NSThread sleepForTimeInterval:0.35];
+    }
+    if (!running) {
+        self.lastErrorDetail = @"录像会话启动失败，请确认已完成用户空间重启";
+        [self finishVideoSessionWithReason:self.lastErrorDetail];
+    }
+}
+
+#pragma mark - Sample Buffer Delegate (Shared Serial sampleBufferQueue)
+
 - (void)captureOutput:(AVCaptureOutput *)output
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
     if (!self.acceptingFrames) {
+        return;
+    }
+
+    if (self.isRecordingVideo) {
+        [self handleVideoSampleBuffer:sampleBuffer];
         return;
     }
 
@@ -404,6 +639,49 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 }
 
+- (void)handleVideoSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    if (!CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+    if (self.warmupFrames < 4) {
+        self.warmupFrames++;
+        return;
+    }
+
+    AVAssetWriter *writer = self.assetWriter;
+    AVAssetWriterInput *input = self.writerInput;
+    if (!writer || !input || writer.status != AVAssetWriterStatusWriting) {
+        return;
+    }
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!self.writerSessionStarted) {
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        if (CMTIME_IS_VALID(pts)) {
+            [writer startSessionAtSourceTime:pts];
+            self.writerSessionStarted = YES;
+            self.videoStartMediaTime = now;
+        } else {
+            return;
+        }
+    }
+
+    if (input.isReadyForMoreMediaData) {
+        if ([input appendSampleBuffer:sampleBuffer]) {
+            self.appendedVideoFrames++;
+        }
+    }
+
+    if (self.videoStartMediaTime > 0 && (now - self.videoStartMediaTime) >= (double)self.targetVideoDurationSec) {
+        self.acceptingFrames = NO;
+        dispatch_async(self.captureQueue, ^{
+            [self finishVideoSessionWithReason:nil];
+        });
+    }
+}
+
+#pragma mark - Teardown & Finalization
+
 - (void)teardownSessionOnly {
     self.acceptingFrames = NO;
 
@@ -412,6 +690,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         self.timeoutTimer = nil;
     }
 
+    // Detach delegate BEFORE stopRunning to prevent iOS 17 deadlocks
     if (self.videoOutput) {
         [self.videoOutput setSampleBufferDelegate:nil queue:NULL];
         self.videoOutput = nil;
@@ -428,12 +707,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 - (void)finishCaptureSession {
-    if (!self.isCapturing) {
+    if (!self.isCapturing || self.isRecordingVideo) {
         return;
     }
     self.isCapturing = NO;
 
     [self teardownSessionOnly];
+    [self notifyCaptureActiveChanged:NO];
 
     NSInteger saved = self.capturedCount;
     NSString *errDetail = (saved == 0) ? (self.lastErrorDetail ?: @"未知抓拍错误") : nil;
@@ -443,6 +723,90 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (completion) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(saved, errDetail);
+        });
+    }
+}
+
+- (void)finishVideoSessionWithReason:(NSString *)overrideReason {
+    if (!self.isCapturing || !self.isRecordingVideo) {
+        return;
+    }
+    self.isCapturing = NO;
+    self.isRecordingVideo = NO;
+
+    [self teardownSessionOnly];
+
+    // Drain any in-flight sampleBufferQueue callback before touching AVAssetWriter
+    dispatch_sync(self.sampleBufferQueue, ^{});
+
+    double elapsed = (self.videoStartMediaTime > 0)
+        ? MAX(0.0, CACurrentMediaTime() - self.videoStartMediaTime)
+        : 0.0;
+    NSInteger frames = self.appendedVideoFrames;
+    NSString *outPath = self.videoOutputPath;
+    BOOL wasInterrupted = self.videoInterrupted;
+
+    AVAssetWriter *writer = self.assetWriter;
+    AVAssetWriterInput *input = self.writerInput;
+    self.assetWriter = nil;
+    self.writerInput = nil;
+    self.videoOutputPath = nil;
+    self.writerSessionStarted = NO;
+    self.videoStartMediaTime = 0;
+    self.appendedVideoFrames = 0;
+    self.videoInterrupted = NO;
+
+    BOOL finalizedOK = NO;
+    if (writer && frames > 0 && writer.status == AVAssetWriterStatusWriting) {
+        @try {
+            [input markAsFinished];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [writer finishWritingWithCompletionHandler:^{
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)));
+            finalizedOK = (writer.status == AVAssetWriterStatusCompleted);
+        } @catch (NSException *exception) {
+            finalizedOK = NO;
+        }
+    } else if (writer) {
+        [writer cancelWriting];
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = outPath.length > 0 ? [fm attributesOfItemAtPath:outPath error:nil] : nil;
+    unsigned long long fileSize = [attrs fileSize];
+    BOOL hasValidFile = (finalizedOK && fileSize > 4096);
+
+    if (hasValidFile) {
+        chmod(outPath.fileSystemRepresentation, 0666);
+    } else if (outPath.length > 0 && [fm fileExistsAtPath:outPath]) {
+        [fm removeItemAtPath:outPath error:nil];
+    }
+
+    [self notifyCaptureActiveChanged:NO];
+
+    NSString *statusText = nil;
+    if (hasValidFile) {
+        NSInteger sec = MAX(1, (NSInteger)llround(elapsed));
+        if (wasInterrupted && overrideReason.length > 0) {
+            statusText = [NSString stringWithFormat:@"已保存 %ld 秒（%@）", (long)sec, overrideReason];
+        } else {
+            statusText = [NSString stringWithFormat:@"已录制 %ld 秒", (long)sec];
+        }
+    } else {
+        statusText = overrideReason.length > 0
+            ? overrideReason
+            : (self.lastErrorDetail.length > 0 ? self.lastErrorDetail : @"未采集到有效视频帧");
+    }
+
+    LockGuardVideoCompletion completion = self.activeVideoCompletion;
+    self.activeVideoCompletion = nil;
+    self.lastErrorDetail = nil;
+
+    if (completion) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(hasValidFile, hasValidFile ? elapsed : 0.0, statusText);
         });
     }
 }
@@ -513,7 +877,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         NSString *destPath = [targetDir stringByAppendingPathComponent:filename];
         BOOL ok = [jpegData writeToFile:destPath options:NSDataWritingAtomic error:nil];
         if (!ok && customFolderPath.length > 0) {
-            // Fallback to default Files app directory if custom path is temporarily unwritable
             NSString *root = LockGuardFilesAppRoot();
             NSString *fallbackDir = [root stringByAppendingPathComponent:folderName];
             [fm createDirectoryAtPath:fallbackDir

@@ -1,7 +1,9 @@
 #import "LockGuardMonitor.h"
-#import "LockGuardConfig.h"
-#import "LockGuardCapture.h"
 #import "LockGuardAlarm.h"
+#import "LockGuardAppAudit.h"
+#import "LockGuardCapture.h"
+#import "LockGuardConfig.h"
+#import "LockGuardIncidentStore.h"
 #import <CoreMotion/CoreMotion.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -24,8 +26,11 @@
 
 @property (nonatomic, assign) NSInteger faceIDFailCount;
 @property (nonatomic, assign) NSInteger passcodeFailCount;
+@property (nonatomic, assign) BOOL faceIDFailedSinceLock;
 @property (nonatomic, assign) CFTimeInterval lastFaceIDEventTime;
+@property (nonatomic, assign) CFTimeInterval lastFaceIDSuccessTime;
 @property (nonatomic, assign) CFTimeInterval lastPasscodeEventTime;
+@property (nonatomic, assign) CFTimeInterval lastPasscodeSuccessTime;
 @property (nonatomic, assign) CFTimeInterval lastPowerDownEventTime;
 @property (nonatomic, assign) CFTimeInterval lastCaptureTriggerTime;
 @property (nonatomic, assign) CFTimeInterval lastUnlockHandledTime;
@@ -41,13 +46,14 @@
 @property (nonatomic, assign) double baseYaw;
 @property (nonatomic, assign) NSInteger motionSpikeCount;
 
-// Pending unlock summary state
+// Pending unlock summary state (deferred until genuine Face ID unlock if suspicious unlock occurred)
 @property (nonatomic, assign) NSInteger pendingFaceIDEvents;
 @property (nonatomic, assign) NSInteger pendingPasscodeEvents;
 @property (nonatomic, assign) NSInteger pendingUnplugEvents;
 @property (nonatomic, assign) NSInteger pendingMotionEvents;
 @property (nonatomic, assign) NSInteger pendingPowerDownEvents;
 @property (nonatomic, assign) NSInteger pendingCapturedPhotos;
+@property (nonatomic, assign) NSInteger pendingSuspiciousUnlocks;
 
 @property (nonatomic, strong) LockGuardToastWindow *toastWindow;
 @property (nonatomic, strong) NSTimer *toastDismissTimer;
@@ -95,6 +101,8 @@
 - (void)syncWithPreferences {
     LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
     [cfg reload];
+
+    [[LockGuardIncidentStore sharedStore] pruneToMaxCount:cfg.vaultMaxIncidents];
 
     if (!cfg.enabled) {
         [[LockGuardAlarm sharedAlarm] stopAlarm];
@@ -325,7 +333,7 @@
 - (void)handleFaceIDFailure {
     dispatch_async(dispatch_get_main_queue(), ^{
         LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
-        if (!cfg.enabled || !cfg.faceIDFailEnabled) {
+        if (!cfg.enabled) {
             return;
         }
         CFTimeInterval now = CACurrentMediaTime();
@@ -333,6 +341,11 @@
             return;
         }
         self.lastFaceIDEventTime = now;
+        self.faceIDFailedSinceLock = YES;
+
+        if (!cfg.faceIDFailEnabled) {
+            return;
+        }
 
         self.faceIDFailCount++;
         if (self.faceIDFailCount >= cfg.faceIDFailThreshold) {
@@ -349,6 +362,8 @@
 - (void)handleFaceIDSuccess {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.faceIDFailCount = 0;
+        self.faceIDFailedSinceLock = NO;
+        self.lastFaceIDSuccessTime = CACurrentMediaTime();
     });
 }
 
@@ -373,6 +388,12 @@
                              initialDelay:0.05
                                startAlarm:cfg.passcodeFailAlarm];
         }
+    });
+}
+
+- (void)handlePasscodeUnlockSuccess {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.lastPasscodeSuccessTime = CACurrentMediaTime();
     });
 }
 
@@ -439,6 +460,38 @@
                        startAlarm:YES];
 }
 
+#pragma mark - Suspicious Passcode Unlock Incident Session (v2.0)
+
+- (void)startSuspiciousPasscodeIncidentSession {
+    LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
+    NSString *videoPath = nil;
+    NSString *incidentID = [[LockGuardIncidentStore sharedStore] createIncidentWithReason:@"面容失败后密码解锁"
+                                                                                maxRetain:cfg.vaultMaxIncidents
+                                                                             videoPathOut:&videoPath];
+    if (incidentID.length == 0 || videoPath.length == 0) {
+        return;
+    }
+
+    // 1. Start foreground App audit trail (runs silently for user-configured duration)
+    [[LockGuardAppAudit sharedAudit] startAuditForIncidentID:incidentID durationSec:cfg.appAuditDurationSec];
+
+    // 2. Start silent 720p H.264 video recording (preempts any active photo burst, bypasses cooldown)
+    NSString *videoFilename = videoPath.lastPathComponent;
+    [[LockGuardCapture sharedCapture] recordSilentVideoToPath:videoPath
+                                                  durationSec:cfg.passcodeVideoDurationSec
+                                                    reasonTag:@"PasscodeUnlock"
+                                        allowPermissionPrompt:NO
+                                                   completion:^(BOOL success, double recordedDurationSec, NSString *statusText) {
+        [[LockGuardIncidentStore sharedStore] updateIncidentID:incidentID
+                                                 videoFilename:(success ? videoFilename : @"")
+                                              videoDurationSec:recordedDurationSec
+                                                   videoStatus:statusText];
+        LockGuardAppendEventLog(@"面容失败后密码解锁",
+                                0,
+                                [NSString stringWithFormat:@"保险箱留证 · %@", statusText ?: @""]);
+    }];
+}
+
 #pragma mark - Lock / Unlock Lifecycle
 
 - (void)handleDeviceLocked {
@@ -449,6 +502,11 @@
         }
         self.lastLockHandledTime = now;
         self.isDeviceLocked = YES;
+        self.faceIDFailedSinceLock = NO;
+
+        // Gracefully finalize any active suspicious video or app audit on lock
+        [[LockGuardCapture sharedCapture] stopVideoRecordingIfActive];
+        [[LockGuardAppAudit sharedAudit] stopAuditWithReason:@"设备锁屏"];
 
         LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
         if (cfg.enabled && cfg.autoArmOnChargeLock && !self.isArmed) {
@@ -495,15 +553,49 @@
             self.autoChargeArmTimer = nil;
         }
 
-        [[LockGuardCapture sharedCapture] flushPendingPhotosIfNeeded];
-        [self showPendingUnlockSummaryIfNeeded];
+        LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
+        BOOL unlockedViaFaceID = (self.lastFaceIDSuccessTime > 0 && (now - self.lastFaceIDSuccessTime) < 3.5);
+        BOOL unlockedViaPasscode = (self.lastPasscodeSuccessTime > 0 && (now - self.lastPasscodeSuccessTime) < 3.5 && !unlockedViaFaceID);
+        BOOL hadFaceIDFail = self.faceIDFailedSinceLock;
+
+        self.faceIDFailedSinceLock = NO;
+        self.lastFaceIDSuccessTime = 0;
+        self.lastPasscodeSuccessTime = 0;
+
+        BOOL isSuspiciousPasscodeUnlock = (cfg.enabled &&
+                                           cfg.passcodeUnlockVideoEnabled &&
+                                           !unlockedViaFaceID &&
+                                           hadFaceIDFail &&
+                                           (unlockedViaPasscode || YES));
+
+        if (isSuspiciousPasscodeUnlock) {
+            // Absolute stealth: NO toast, NO haptics; defer all alerts until genuine Face ID unlock
+            self.pendingSuspiciousUnlocks++;
+            [self startSuspiciousPasscodeIncidentSession];
+            return;
+        }
+
+        if (unlockedViaFaceID) {
+            // Genuine owner returned via Face ID: finalize any lingering audit and deliver deferred summary
+            [[LockGuardCapture sharedCapture] stopVideoRecordingIfActive];
+            [[LockGuardAppAudit sharedAudit] stopAuditWithReason:@"本人面容解锁"];
+            [[LockGuardCapture sharedCapture] flushPendingPhotosIfNeeded];
+            [self showPendingUnlockSummaryAllowSuspicious:YES];
+        } else {
+            // Normal passcode unlock without prior Face ID failure: never leak pending suspicious alerts
+            [[LockGuardCapture sharedCapture] flushPendingPhotosIfNeeded];
+            if (self.pendingSuspiciousUnlocks == 0) {
+                [self showPendingUnlockSummaryAllowSuspicious:NO];
+            }
+        }
     });
 }
 
-- (void)showPendingUnlockSummaryIfNeeded {
+- (void)showPendingUnlockSummaryAllowSuspicious:(BOOL)allowSuspicious {
+    NSInteger suspCount = allowSuspicious ? self.pendingSuspiciousUnlocks : 0;
     NSInteger totalEvents = self.pendingFaceIDEvents + self.pendingPasscodeEvents +
                             self.pendingUnplugEvents + self.pendingMotionEvents +
-                            self.pendingPowerDownEvents;
+                            self.pendingPowerDownEvents + suspCount;
     NSInteger totalPhotos = self.pendingCapturedPhotos;
 
     if (totalEvents == 0 && totalPhotos == 0) {
@@ -511,6 +603,9 @@
     }
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (suspCount > 0) {
+        [parts addObject:[NSString stringWithFormat:@"%ld次异常密码解锁(已留证)", (long)suspCount]];
+    }
     if (self.pendingFaceIDEvents > 0) {
         [parts addObject:[NSString stringWithFormat:@"%ld次面容失败", (long)self.pendingFaceIDEvents]];
     }
@@ -533,6 +628,9 @@
     self.pendingMotionEvents = 0;
     self.pendingPowerDownEvents = 0;
     self.pendingCapturedPhotos = 0;
+    if (allowSuspicious) {
+        self.pendingSuspiciousUnlocks = 0;
+    }
 
     if (![LockGuardConfig sharedConfig].unlockSummaryEnabled) {
         return;
@@ -540,7 +638,9 @@
 
     NSString *detail = [parts componentsJoinedByString:@"、"];
     NSString *message = nil;
-    if (totalPhotos > 0) {
+    if (suspCount > 0) {
+        message = [NSString stringWithFormat:@"锁屏守护：%@，请进保险箱查看", detail];
+    } else if (totalPhotos > 0) {
         message = [NSString stringWithFormat:@"锁屏守护：记录%@，已抓拍 %ld 张", detail, (long)totalPhotos];
     } else {
         message = [NSString stringWithFormat:@"锁屏守护：记录%@", detail];
@@ -570,6 +670,41 @@
                 ? [NSString stringWithFormat:@"测试完成：已抓拍 %ld 张 -> %@", (long)savedCount, destLabel]
                 : [NSString stringWithFormat:@"抓拍失败：%@", errorDetail ?: @"未知原因"];
             LockGuardAppendEventLog(@"手动测试抓拍", savedCount, savedCount > 0 ? destLabel : (errorDetail ?: @"未知原因"));
+            [self showToastMessage:msg];
+        }];
+    });
+}
+
+- (void)triggerTestVideo {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
+        [cfg reload];
+        [self showToastMessage:@"正在测试 5 秒静默录像并写入保险箱..."];
+
+        NSString *videoPath = nil;
+        NSString *incidentID = [[LockGuardIncidentStore sharedStore] createIncidentWithReason:@"手动测试静默录像"
+                                                                                    maxRetain:cfg.vaultMaxIncidents
+                                                                                 videoPathOut:&videoPath];
+        if (incidentID.length == 0 || videoPath.length == 0) {
+            [self showToastMessage:@"测试录像失败：无法创建保险箱目录"];
+            return;
+        }
+
+        NSString *videoFilename = videoPath.lastPathComponent;
+        [[LockGuardAppAudit sharedAudit] startAuditForIncidentID:incidentID durationSec:15];
+        [[LockGuardCapture sharedCapture] recordSilentVideoToPath:videoPath
+                                                      durationSec:5
+                                                        reasonTag:@"TestVideo"
+                                            allowPermissionPrompt:YES
+                                                       completion:^(BOOL success, double recordedDurationSec, NSString *statusText) {
+            [[LockGuardIncidentStore sharedStore] updateIncidentID:incidentID
+                                                     videoFilename:(success ? videoFilename : @"")
+                                                  videoDurationSec:recordedDurationSec
+                                                       videoStatus:statusText];
+            NSString *msg = success
+                ? [NSString stringWithFormat:@"测试录像完成（%@），请进证据保险箱查看", statusText]
+                : [NSString stringWithFormat:@"测试录像失败：%@", statusText ?: @"未知原因"];
+            LockGuardAppendEventLog(@"手动测试静默录像", 0, statusText ?: @"");
             [self showToastMessage:msg];
         }];
     });

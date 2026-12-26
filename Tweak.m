@@ -38,24 +38,34 @@ static void HookedCoverSheetBiometricEvent(id self, SEL _cmd, NSUInteger event) 
     }
 }
 
-#pragma mark - Passcode Failure Hook
+#pragma mark - Passcode Failure & Unlock Method Distinction Hook
 
 static long long (*OrigEvaluateAuthAttempt)(id self, SEL _cmd, id attempt, NSError * __autoreleasing *outError);
 static long long HookedEvaluateAuthAttempt(id self, SEL _cmd, id attempt, NSError * __autoreleasing *outError) {
     long long ret = OrigEvaluateAuthAttempt ? OrigEvaluateAuthAttempt(self, _cmd, attempt, outError) : 0;
     // SBFAuthenticationResult: 0 = Invalid, 1 = Failed (wrong passcode), 2 = Authenticated
-    if (ret == 1) {
-        BOOL isBiometricAttempt = NO;
-        SEL typeSel = NSSelectorFromString(@"type");
-        if (attempt && [attempt respondsToSelector:typeSel]) {
-            NSUInteger reqType = ((NSUInteger (*)(id, SEL))objc_msgSend)(attempt, typeSel);
-            // SBFAuthenticationRequestType: 1 = Passcode, 2 = Biometric
-            if (reqType == 2) {
-                isBiometricAttempt = YES;
-            }
+    BOOL isBiometricAttempt = NO;
+    BOOL isPasscodeAttempt = NO;
+    SEL typeSel = NSSelectorFromString(@"type");
+    if (attempt && [attempt respondsToSelector:typeSel]) {
+        NSUInteger reqType = ((NSUInteger (*)(id, SEL))objc_msgSend)(attempt, typeSel);
+        // SBFAuthenticationRequestType: 1 = Passcode, 2 = Biometric
+        if (reqType == 2) {
+            isBiometricAttempt = YES;
+        } else if (reqType == 1) {
+            isPasscodeAttempt = YES;
         }
+    }
+
+    if (ret == 1) {
         if (!isBiometricAttempt) {
             [[LockGuardMonitor sharedMonitor] handlePasscodeFailure];
+        }
+    } else if (ret == 2) {
+        if (isBiometricAttempt) {
+            [[LockGuardMonitor sharedMonitor] handleFaceIDSuccess];
+        } else if (isPasscodeAttempt) {
+            [[LockGuardMonitor sharedMonitor] handlePasscodeUnlockSuccess];
         }
     }
     return ret;
@@ -78,6 +88,134 @@ static BOOL HookedFinishUIUnlock(id self, SEL _cmd, int source, id options) {
         [[LockGuardMonitor sharedMonitor] handleDeviceUnlocked];
     }
     return result;
+}
+
+#pragma mark - Defensive Green Dot Suppression (Active ONLY During LockGuard Capture)
+
+static NSHashTable *sTrackedIndicatorVCs = nil;
+
+static BOOL LockGuardShouldSuppressGreenDot(void) {
+    LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
+    return (cfg.enabled && cfg.hideGreenDotDuringCapture && [LockGuardCapture sharedCapture].isCapturing);
+}
+
+static void LockGuardApplyIndicatorHiddenState(UIViewController *vc, BOOL hidden) {
+    if (!vc || ![vc isKindOfClass:[UIViewController class]]) {
+        return;
+    }
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (vc.isViewLoaded) {
+                vc.view.hidden = hidden;
+                vc.view.alpha = hidden ? 0.0 : 1.0;
+            }
+        });
+        return;
+    }
+    if (vc.isViewLoaded) {
+        vc.view.hidden = hidden;
+        vc.view.alpha = hidden ? 0.0 : 1.0;
+    }
+}
+
+static void LockGuardTrackIndicatorVC(id vc) {
+    if (!vc || ![vc isKindOfClass:[UIViewController class]]) {
+        return;
+    }
+    if (!sTrackedIndicatorVCs) {
+        sTrackedIndicatorVCs = [NSHashTable weakObjectsHashTable];
+    }
+    [sTrackedIndicatorVCs addObject:vc];
+}
+
+static void LockGuardRefreshAllTrackedIndicators(BOOL suppress) {
+    if (!sTrackedIndicatorVCs) {
+        return;
+    }
+    for (id obj in [sTrackedIndicatorVCs allObjects]) {
+        LockGuardApplyIndicatorHiddenState((UIViewController *)obj, suppress);
+    }
+}
+
+static void (*OrigUpdateIndicatorVisibility)(id self, SEL _cmd, BOOL visible);
+static void HookedUpdateIndicatorVisibility(id self, SEL _cmd, BOOL visible) {
+    LockGuardTrackIndicatorVC(self);
+    BOOL suppress = LockGuardShouldSuppressGreenDot();
+    if (OrigUpdateIndicatorVisibility) {
+        OrigUpdateIndicatorVisibility(self, _cmd, suppress ? NO : visible);
+    }
+    LockGuardApplyIndicatorHiddenState((UIViewController *)self, suppress);
+}
+
+static void (*OrigUpdateIndicatorVisibilitySkipFade)(id self, SEL _cmd, BOOL visible, BOOL skipFade);
+static void HookedUpdateIndicatorVisibilitySkipFade(id self, SEL _cmd, BOOL visible, BOOL skipFade) {
+    LockGuardTrackIndicatorVC(self);
+    BOOL suppress = LockGuardShouldSuppressGreenDot();
+    if (OrigUpdateIndicatorVisibilitySkipFade) {
+        OrigUpdateIndicatorVisibilitySkipFade(self, _cmd, suppress ? NO : visible, skipFade);
+    }
+    LockGuardApplyIndicatorHiddenState((UIViewController *)self, suppress);
+}
+
+static void (*OrigUpdateIndicatorFastFade)(id self, SEL _cmd, BOOL visible);
+static void HookedUpdateIndicatorFastFade(id self, SEL _cmd, BOOL visible) {
+    LockGuardTrackIndicatorVC(self);
+    BOOL suppress = LockGuardShouldSuppressGreenDot();
+    if (OrigUpdateIndicatorFastFade) {
+        OrigUpdateIndicatorFastFade(self, _cmd, suppress ? NO : visible);
+    }
+    LockGuardApplyIndicatorHiddenState((UIViewController *)self, suppress);
+}
+
+static void (*OrigManagerSetIndicatorVisible)(id self, SEL _cmd, BOOL visible, NSUInteger location);
+static void HookedManagerSetIndicatorVisible(id self, SEL _cmd, BOOL visible, NSUInteger location) {
+    BOOL suppress = LockGuardShouldSuppressGreenDot();
+    if (OrigManagerSetIndicatorVisible) {
+        OrigManagerSetIndicatorVisible(self, _cmd, suppress ? NO : visible, location);
+    }
+}
+
+static void InstallGreenDotSuppressionHooks(void) {
+    Class vcCls = objc_getClass("SBRecordingIndicatorViewController");
+    if (vcCls) {
+        Method m1 = class_getInstanceMethod(vcCls, NSSelectorFromString(@"updateIndicatorVisibility:"));
+        if (m1) {
+            OrigUpdateIndicatorVisibility = (void (*)(id, SEL, BOOL))method_setImplementation(
+                m1, (IMP)HookedUpdateIndicatorVisibility
+            );
+        }
+        Method m2 = class_getInstanceMethod(vcCls, NSSelectorFromString(@"updateIndicatorVisibility:skipFadeOutAnimation:"));
+        if (m2) {
+            OrigUpdateIndicatorVisibilitySkipFade = (void (*)(id, SEL, BOOL, BOOL))method_setImplementation(
+                m2, (IMP)HookedUpdateIndicatorVisibilitySkipFade
+            );
+        }
+        Method m3 = class_getInstanceMethod(vcCls, NSSelectorFromString(@"updateIndicatorVisibilityWithFastFadeAnimation:"));
+        if (m3) {
+            OrigUpdateIndicatorFastFade = (void (*)(id, SEL, BOOL))method_setImplementation(
+                m3, (IMP)HookedUpdateIndicatorFastFade
+            );
+        }
+    }
+
+    Class mgrCls = objc_getClass("SBRecordingIndicatorManager");
+    if (mgrCls) {
+        Method mm = class_getInstanceMethod(mgrCls, NSSelectorFromString(@"setIndicatorVisible:atLocation:"));
+        if (mm) {
+            OrigManagerSetIndicatorVisible = (void (*)(id, SEL, BOOL, NSUInteger))method_setImplementation(
+                mm, (IMP)HookedManagerSetIndicatorVisible
+            );
+        }
+    }
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:kLockGuardCaptureActiveChangedNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        BOOL active = [note.userInfo[@"active"] boolValue];
+        BOOL suppress = (active && [LockGuardConfig sharedConfig].enabled && [LockGuardConfig sharedConfig].hideGreenDotDuringCapture);
+        LockGuardRefreshAllTrackedIndicators(suppress);
+    }];
 }
 
 #pragma mark - Anti-Theft Control Center & Power-Down Protection While Armed
@@ -155,6 +293,8 @@ static void LockGuardDarwinCallback(CFNotificationCenterRef center,
         [[LockGuardMonitor sharedMonitor] syncWithPreferences];
     } else if ([notif isEqualToString:kLockGuardCmdTestCaptureNotification]) {
         [[LockGuardMonitor sharedMonitor] triggerTestCapture];
+    } else if ([notif isEqualToString:kLockGuardCmdTestVideoNotification]) {
+        [[LockGuardMonitor sharedMonitor] triggerTestVideo];
     } else if ([notif isEqualToString:kLockGuardCmdTestAlarmNotification]) {
         [[LockGuardMonitor sharedMonitor] triggerTestAlarm];
     } else if ([notif isEqualToString:kLockGuardCmdToggleArmNotification]) {
@@ -192,7 +332,7 @@ static void InstallSpringBoardHooks(void) {
         }
     }
 
-    // 2. Passcode failure hook
+    // 2. Passcode failure & unlock-type hook
     Class authCls = objc_getClass("SBFUserAuthenticationController");
     if (authCls) {
         Method evalM = class_getInstanceMethod(authCls, NSSelectorFromString(@"_evaluateAuthenticationAttempt:outError:"));
@@ -274,11 +414,15 @@ static void InstallSpringBoardHooks(void) {
         }
     }
 
-    // 7. Register Darwin notifications
+    // 7. Defensive green-dot suppression while LockGuard is capturing
+    InstallGreenDotSuppressionHooks();
+
+    // 8. Register Darwin notifications
     CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
     NSArray<NSString *> *notifs = @[
         kLockGuardPrefsChangedNotification,
         kLockGuardCmdTestCaptureNotification,
+        kLockGuardCmdTestVideoNotification,
         kLockGuardCmdTestAlarmNotification,
         kLockGuardCmdToggleArmNotification,
         kLockGuardCmdFlushPendingNotification,

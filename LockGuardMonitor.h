@@ -15,11 +15,13 @@
 - (void)handleFaceIDFailure;
 - (void)handleFaceIDSuccess;
 - (void)handlePasscodeFailure;
+- (void)handlePasscodeUnlockSuccess;
 - (void)handlePowerDownAttempt;
 - (void)handleDeviceLocked;
 - (void)handleDeviceUnlocked;
 
 - (void)triggerTestCapture;
+- (void)triggerTestVideo;
 - (void)triggerTestAlarm;
 
 @end

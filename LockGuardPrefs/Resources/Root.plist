@@ -42,7 +42,167 @@
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
 
-		<!-- 2. 面容与密码失败触发 -->
+		<!-- 2. v2.0 隐蔽取证与证据保险箱 -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>隐蔽录像与行为审计（v2.0）</string>
+			<key>footerText</key>
+			<string>当别人刷脸失败后改用密码解锁时，手机表面保持绝对静默（不弹窗不震动），暗中录制无声前置视频并记录其打开过的软件与停留时长，全部加密隔离存进证据保险箱；直到下次你本人刷 Face ID 解锁才悄悄提示。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>打开证据保险箱（仅限 Face ID）</string>
+			<key>action</key>
+			<string>openVaultTapped</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>passcodeUnlockVideoEnabled</string>
+			<key>label</key>
+			<string>面容失败后密码解锁静默录像</string>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>default</key>
+			<integer>15</integer>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>passcodeVideoDurationSec</string>
+			<key>label</key>
+			<string>静默录像时长</string>
+			<key>validValues</key>
+			<array>
+				<integer>5</integer>
+				<integer>10</integer>
+				<integer>15</integer>
+				<integer>20</integer>
+				<integer>30</integer>
+				<integer>60</integer>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>5 秒</string>
+				<string>10 秒</string>
+				<string>15 秒（默认）</string>
+				<string>20 秒</string>
+				<string>30 秒</string>
+				<string>60 秒</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>default</key>
+			<integer>120</integer>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>appAuditDurationSec</string>
+			<key>label</key>
+			<string>软件访问轨迹追踪时长</string>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>30</integer>
+				<integer>60</integer>
+				<integer>120</integer>
+				<integer>180</integer>
+				<integer>300</integer>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>关闭追踪</string>
+				<string>30 秒</string>
+				<string>1 分钟</string>
+				<string>2 分钟（默认）</string>
+				<string>3 分钟</string>
+				<string>5 分钟</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>default</key>
+			<integer>10</integer>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>vaultMaxIncidents</string>
+			<key>label</key>
+			<string>保险箱最多保留档案数</string>
+			<key>validValues</key>
+			<array>
+				<integer>5</integer>
+				<integer>10</integer>
+				<integer>20</integer>
+				<integer>30</integer>
+				<integer>50</integer>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>保留最近 5 条</string>
+				<string>保留最近 10 条（默认）</string>
+				<string>保留最近 20 条</string>
+				<string>保留最近 30 条</string>
+				<string>保留最近 50 条</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>hideGreenDotDuringCapture</string>
+			<key>label</key>
+			<string>采集期间精准隐藏相机绿点</string>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>biometricProtectPrefs</string>
+			<key>label</key>
+			<string>关闭核心开关与清空需纯 Face ID</string>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+
+		<!-- 3. 面容与密码失败触发 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -164,7 +324,7 @@
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
 
-		<!-- 3. 抓拍张数与保存设置 -->
+		<!-- 4. 抓拍张数与保存设置 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -328,7 +488,7 @@
 			<string>resetFolderTapped</string>
 		</dict>
 
-		<!-- 4. 拔线、移动与防操作布防 -->
+		<!-- 5. 拔线、移动与防操作布防 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -538,7 +698,7 @@
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
 
-		<!-- 5. 拦截记录与测试 -->
+		<!-- 6. 拦截记录与测试 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -568,6 +728,14 @@
 			<string>立即测试前置静默抓拍</string>
 			<key>action</key>
 			<string>testCaptureTapped</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>立即测试静默录像（5秒存入保险箱）</string>
+			<key>action</key>
+			<string>testVideoTapped</string>
 		</dict>
 		<dict>
 			<key>cell</key>

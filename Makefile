@@ -12,12 +12,14 @@ TWEAK_NAME := LockGuard
 LockGuard_FILES := Tweak.m \
 	LockGuardConfig.m \
 	LockGuardDaemonHook.m \
+	LockGuardIncidentStore.m \
+	LockGuardAppAudit.m \
 	LockGuardCapture.m \
 	LockGuardAlarm.m \
 	LockGuardMonitor.m
 LOCKGUARD_PAC_CFLAGS := $(shell clang -fno-ptrauth-objc-class-ro -fsyntax-only -x objective-c /dev/null >/dev/null 2>&1 && echo -fno-ptrauth-objc-class-ro)
 LockGuard_CFLAGS := -fobjc-arc -Wno-error=deprecated-declarations $(LOCKGUARD_PAC_CFLAGS)
-LockGuard_FRAMEWORKS := UIKit Foundation AVFoundation AVFAudio AudioToolbox CoreMotion Photos CoreGraphics CoreImage CoreMedia QuartzCore
+LockGuard_FRAMEWORKS := UIKit Foundation AVFoundation AVFAudio AudioToolbox CoreMotion Photos CoreGraphics CoreImage CoreMedia CoreVideo QuartzCore
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 

@@ -4,12 +4,17 @@ extern NSString *const kLockGuardPrefsPath;
 extern NSString *const kLockGuardStatePath;
 extern NSString *const kLockGuardPendingPhotosDir;
 extern NSString *const kLockGuardEventLogPath;
+extern NSString *const kLockGuardVaultDir;
+extern NSString *const kLockGuardVaultManifestPath;
 
 extern NSString *const kLockGuardPrefsChangedNotification;
 extern NSString *const kLockGuardCmdTestCaptureNotification;
+extern NSString *const kLockGuardCmdTestVideoNotification;
 extern NSString *const kLockGuardCmdTestAlarmNotification;
 extern NSString *const kLockGuardCmdToggleArmNotification;
 extern NSString *const kLockGuardCmdFlushPendingNotification;
+
+extern NSString *const kLockGuardCaptureActiveChangedNotification;
 
 typedef NS_ENUM(NSInteger, LockGuardSaveDestination) {
     LockGuardSaveDestinationFiles = 0,
@@ -41,6 +46,14 @@ void LockGuardAppendEventLog(NSString *reasonTitle, NSInteger photoCount, NSStri
 @property (nonatomic, assign, readonly) BOOL passcodeFailEnabled;
 @property (nonatomic, assign, readonly) NSInteger passcodeFailThreshold;
 @property (nonatomic, assign, readonly) BOOL passcodeFailAlarm;
+
+// v2.0 Suspicious Passcode Unlock Video, App Audit & Stealth Vault
+@property (nonatomic, assign, readonly) BOOL passcodeUnlockVideoEnabled;
+@property (nonatomic, assign, readonly) NSInteger passcodeVideoDurationSec;
+@property (nonatomic, assign, readonly) NSInteger appAuditDurationSec;
+@property (nonatomic, assign, readonly) NSInteger vaultMaxIncidents;
+@property (nonatomic, assign, readonly) BOOL hideGreenDotDuringCapture;
+@property (nonatomic, assign, readonly) BOOL biometricProtectPrefs;
 
 // Capture & Save
 @property (nonatomic, assign, readonly) NSInteger capturePhotoCount;

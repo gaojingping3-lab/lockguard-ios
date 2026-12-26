@@ -7,12 +7,17 @@ NSString *const kLockGuardPrefsPath = @"/var/mobile/Library/Preferences/com.axs.
 NSString *const kLockGuardStatePath = @"/var/mobile/Library/LockGuard.state.plist";
 NSString *const kLockGuardPendingPhotosDir = @"/var/mobile/Library/Caches/LockGuardPendingPhotos";
 NSString *const kLockGuardEventLogPath = @"/var/mobile/Library/LockGuard.events.plist";
+NSString *const kLockGuardVaultDir = @"/var/mobile/Library/Application Support/.LockGuardVault";
+NSString *const kLockGuardVaultManifestPath = @"/var/mobile/Library/Application Support/.LockGuardVault/incidents.plist";
 
 NSString *const kLockGuardPrefsChangedNotification = @"com.axs.lockguard.prefs.changed";
 NSString *const kLockGuardCmdTestCaptureNotification = @"com.axs.lockguard.cmd.testCapture";
+NSString *const kLockGuardCmdTestVideoNotification = @"com.axs.lockguard.cmd.testVideo";
 NSString *const kLockGuardCmdTestAlarmNotification = @"com.axs.lockguard.cmd.testAlarm";
 NSString *const kLockGuardCmdToggleArmNotification = @"com.axs.lockguard.cmd.toggleArm";
 NSString *const kLockGuardCmdFlushPendingNotification = @"com.axs.lockguard.cmd.flushPending";
+
+NSString *const kLockGuardCaptureActiveChangedNotification = @"LockGuardCaptureActiveChangedNotification";
 
 NSDictionary *LockGuardLoadPreferencesDictionary(void) {
     @try {
@@ -58,7 +63,8 @@ BOOL LockGuardReadRuntimeCapturingState(void) {
         }
         NSTimeInterval updatedAt = [state[@"updatedAt"] doubleValue];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (updatedAt > 0 && (now - updatedAt) > 30.0) {
+        // Allow up to 90s for configurable video recording durations (max 60s + margin)
+        if (updatedAt > 0 && (now - updatedAt) > 90.0) {
             return NO;
         }
         return YES;
@@ -89,7 +95,7 @@ void LockGuardAppendEventLog(NSString *reasonTitle, NSInteger photoCount, NSStri
             @"detail": detail ?: @"",
         };
         [events insertObject:entry atIndex:0];
-        while (events.count > 30) {
+        while (events.count > 50) {
             [events removeLastObject];
         }
         [events writeToFile:kLockGuardEventLogPath atomically:YES];
@@ -126,6 +132,14 @@ NSString *LockGuardFilesAppRoot(void) {
 @property (nonatomic, assign, readwrite) BOOL passcodeFailEnabled;
 @property (nonatomic, assign, readwrite) NSInteger passcodeFailThreshold;
 @property (nonatomic, assign, readwrite) BOOL passcodeFailAlarm;
+
+@property (nonatomic, assign, readwrite) BOOL passcodeUnlockVideoEnabled;
+@property (nonatomic, assign, readwrite) NSInteger passcodeVideoDurationSec;
+@property (nonatomic, assign, readwrite) NSInteger appAuditDurationSec;
+@property (nonatomic, assign, readwrite) NSInteger vaultMaxIncidents;
+@property (nonatomic, assign, readwrite) BOOL hideGreenDotDuringCapture;
+@property (nonatomic, assign, readwrite) BOOL biometricProtectPrefs;
+
 @property (nonatomic, assign, readwrite) NSInteger capturePhotoCount;
 @property (nonatomic, assign, readwrite) NSInteger captureIntervalMs;
 @property (nonatomic, assign, readwrite) NSInteger captureCooldownSec;
@@ -190,6 +204,13 @@ static NSInteger lg_int(NSDictionary *d, NSString *key, NSInteger def, NSInteger
     self.passcodeFailEnabled = lg_bool(d, @"passcodeFailEnabled", YES);
     self.passcodeFailThreshold = lg_int(d, @"passcodeFailThreshold", 1, 1, 5);
     self.passcodeFailAlarm = lg_bool(d, @"passcodeFailAlarm", NO);
+
+    self.passcodeUnlockVideoEnabled = lg_bool(d, @"passcodeUnlockVideoEnabled", YES);
+    self.passcodeVideoDurationSec = lg_int(d, @"passcodeVideoDurationSec", 15, 5, 60);
+    self.appAuditDurationSec = lg_int(d, @"appAuditDurationSec", 120, 0, 300);
+    self.vaultMaxIncidents = lg_int(d, @"vaultMaxIncidents", 10, 5, 50);
+    self.hideGreenDotDuringCapture = lg_bool(d, @"hideGreenDotDuringCapture", YES);
+    self.biometricProtectPrefs = lg_bool(d, @"biometricProtectPrefs", YES);
 
     self.capturePhotoCount = lg_int(d, @"capturePhotoCount", 1, 1, 5);
     self.captureIntervalMs = lg_int(d, @"captureIntervalMs", 600, 300, 3000);
