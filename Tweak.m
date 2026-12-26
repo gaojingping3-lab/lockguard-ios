@@ -90,131 +90,59 @@ static BOOL HookedFinishUIUnlock(id self, SEL _cmd, int source, id options) {
     return result;
 }
 
-#pragma mark - Defensive Green Dot Suppression (Active ONLY During LockGuard Capture)
+#pragma mark - Hook-Free Window-Level Green Dot Suppression (Zero PAC / Sensor Crash Risk)
 
-static NSHashTable *sTrackedIndicatorVCs = nil;
+static NSTimer *sGreenDotGuardTimer = nil;
 
-static BOOL LockGuardShouldSuppressGreenDot(void) {
-    LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
-    return (cfg.enabled && cfg.hideGreenDotDuringCapture && [LockGuardCapture sharedCapture].isCapturing);
-}
-
-static void LockGuardApplyIndicatorHiddenState(UIViewController *vc, BOOL hidden) {
-    if (!vc || ![vc isKindOfClass:[UIViewController class]]) {
-        return;
-    }
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (vc.isViewLoaded) {
-                vc.view.hidden = hidden;
-                vc.view.alpha = hidden ? 0.0 : 1.0;
+static void LockGuardSetRecordingIndicatorWindowsHidden(BOOL hidden) {
+    @try {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
             }
-        });
-        return;
-    }
-    if (vc.isViewLoaded) {
-        vc.view.hidden = hidden;
-        vc.view.alpha = hidden ? 0.0 : 1.0;
-    }
-}
-
-static void LockGuardTrackIndicatorVC(id vc) {
-    if (!vc || ![vc isKindOfClass:[UIViewController class]]) {
-        return;
-    }
-    if (!sTrackedIndicatorVCs) {
-        sTrackedIndicatorVCs = [NSHashTable weakObjectsHashTable];
-    }
-    [sTrackedIndicatorVCs addObject:vc];
-}
-
-static void LockGuardRefreshAllTrackedIndicators(BOOL suppress) {
-    if (!sTrackedIndicatorVCs) {
-        return;
-    }
-    for (id obj in [sTrackedIndicatorVCs allObjects]) {
-        LockGuardApplyIndicatorHiddenState((UIViewController *)obj, suppress);
-    }
-}
-
-static void (*OrigUpdateIndicatorVisibility)(id self, SEL _cmd, BOOL visible);
-static void HookedUpdateIndicatorVisibility(id self, SEL _cmd, BOOL visible) {
-    LockGuardTrackIndicatorVC(self);
-    BOOL suppress = LockGuardShouldSuppressGreenDot();
-    if (OrigUpdateIndicatorVisibility) {
-        OrigUpdateIndicatorVisibility(self, _cmd, suppress ? NO : visible);
-    }
-    LockGuardApplyIndicatorHiddenState((UIViewController *)self, suppress);
-}
-
-static void (*OrigUpdateIndicatorVisibilitySkipFade)(id self, SEL _cmd, BOOL visible, BOOL skipFade);
-static void HookedUpdateIndicatorVisibilitySkipFade(id self, SEL _cmd, BOOL visible, BOOL skipFade) {
-    LockGuardTrackIndicatorVC(self);
-    BOOL suppress = LockGuardShouldSuppressGreenDot();
-    if (OrigUpdateIndicatorVisibilitySkipFade) {
-        OrigUpdateIndicatorVisibilitySkipFade(self, _cmd, suppress ? NO : visible, skipFade);
-    }
-    LockGuardApplyIndicatorHiddenState((UIViewController *)self, suppress);
-}
-
-static void (*OrigUpdateIndicatorFastFade)(id self, SEL _cmd, BOOL visible);
-static void HookedUpdateIndicatorFastFade(id self, SEL _cmd, BOOL visible) {
-    LockGuardTrackIndicatorVC(self);
-    BOOL suppress = LockGuardShouldSuppressGreenDot();
-    if (OrigUpdateIndicatorFastFade) {
-        OrigUpdateIndicatorFastFade(self, _cmd, suppress ? NO : visible);
-    }
-    LockGuardApplyIndicatorHiddenState((UIViewController *)self, suppress);
-}
-
-static void (*OrigManagerSetIndicatorVisible)(id self, SEL _cmd, BOOL visible, NSUInteger location);
-static void HookedManagerSetIndicatorVisible(id self, SEL _cmd, BOOL visible, NSUInteger location) {
-    BOOL suppress = LockGuardShouldSuppressGreenDot();
-    if (OrigManagerSetIndicatorVisible) {
-        OrigManagerSetIndicatorVisible(self, _cmd, suppress ? NO : visible, location);
-    }
-}
-
-static void InstallGreenDotSuppressionHooks(void) {
-    Class vcCls = objc_getClass("SBRecordingIndicatorViewController");
-    if (vcCls) {
-        Method m1 = class_getInstanceMethod(vcCls, NSSelectorFromString(@"updateIndicatorVisibility:"));
-        if (m1) {
-            OrigUpdateIndicatorVisibility = (void (*)(id, SEL, BOOL))method_setImplementation(
-                m1, (IMP)HookedUpdateIndicatorVisibility
-            );
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *win in ws.windows) {
+                NSString *winCls = NSStringFromClass([win class]) ?: @"";
+                NSString *vcCls = win.rootViewController ? (NSStringFromClass([win.rootViewController class]) ?: @"") : @"";
+                if ([winCls containsString:@"RecordingIndicator"] ||
+                    [vcCls containsString:@"RecordingIndicator"]) {
+                    win.alpha = hidden ? 0.0 : 1.0;
+                }
+            }
         }
-        Method m2 = class_getInstanceMethod(vcCls, NSSelectorFromString(@"updateIndicatorVisibility:skipFadeOutAnimation:"));
-        if (m2) {
-            OrigUpdateIndicatorVisibilitySkipFade = (void (*)(id, SEL, BOOL, BOOL))method_setImplementation(
-                m2, (IMP)HookedUpdateIndicatorVisibilitySkipFade
-            );
-        }
-        Method m3 = class_getInstanceMethod(vcCls, NSSelectorFromString(@"updateIndicatorVisibilityWithFastFadeAnimation:"));
-        if (m3) {
-            OrigUpdateIndicatorFastFade = (void (*)(id, SEL, BOOL))method_setImplementation(
-                m3, (IMP)HookedUpdateIndicatorFastFade
-            );
-        }
+    } @catch (NSException *exception) {
     }
+}
 
-    Class mgrCls = objc_getClass("SBRecordingIndicatorManager");
-    if (mgrCls) {
-        Method mm = class_getInstanceMethod(mgrCls, NSSelectorFromString(@"setIndicatorVisible:atLocation:"));
-        if (mm) {
-            OrigManagerSetIndicatorVisible = (void (*)(id, SEL, BOOL, NSUInteger))method_setImplementation(
-                mm, (IMP)HookedManagerSetIndicatorVisible
-            );
-        }
-    }
-
+static void InstallSafeGreenDotObserver(void) {
     [[NSNotificationCenter defaultCenter] addObserverForName:kLockGuardCaptureActiveChangedNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
         BOOL active = [note.userInfo[@"active"] boolValue];
-        BOOL suppress = (active && [LockGuardConfig sharedConfig].enabled && [LockGuardConfig sharedConfig].hideGreenDotDuringCapture);
-        LockGuardRefreshAllTrackedIndicators(suppress);
+        LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
+        BOOL suppress = (active && cfg.enabled && cfg.hideGreenDotDuringCapture);
+
+        [sGreenDotGuardTimer invalidate];
+        sGreenDotGuardTimer = nil;
+
+        if (suppress) {
+            LockGuardSetRecordingIndicatorWindowsHidden(YES);
+            sGreenDotGuardTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                                  repeats:YES
+                                                                    block:^(NSTimer * _Nonnull timer) {
+                if (![LockGuardCapture sharedCapture].isCapturing ||
+                    ![LockGuardConfig sharedConfig].hideGreenDotDuringCapture) {
+                    [timer invalidate];
+                    sGreenDotGuardTimer = nil;
+                    LockGuardSetRecordingIndicatorWindowsHidden(NO);
+                    return;
+                }
+                LockGuardSetRecordingIndicatorWindowsHidden(YES);
+            }];
+        } else {
+            LockGuardSetRecordingIndicatorWindowsHidden(NO);
+        }
     }];
 }
 
@@ -414,8 +342,8 @@ static void InstallSpringBoardHooks(void) {
         }
     }
 
-    // 7. Defensive green-dot suppression while LockGuard is capturing
-    InstallGreenDotSuppressionHooks();
+    // 7. Hook-free window-level green-dot suppression while LockGuard is capturing
+    InstallSafeGreenDotObserver();
 
     // 8. Register Darwin notifications
     CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
