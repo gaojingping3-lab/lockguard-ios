@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 BUNDLE_NAME := LockGuardPrefs
 
-LockGuardPrefs_FILES := LockGuardRootListController.m LockGuardVaultController.m
+LockGuardPrefs_FILES := LockGuardRootListController.m LockGuardVaultController.m LockGuardAppPickerController.m
 LOCKGUARD_PREFS_PAC_CFLAGS := $(shell clang -fno-ptrauth-objc-class-ro -fsyntax-only -x objective-c /dev/null >/dev/null 2>&1 && echo -fno-ptrauth-objc-class-ro)
 LockGuardPrefs_CFLAGS := -fobjc-arc -Wno-error=deprecated-declarations $(LOCKGUARD_PREFS_PAC_CFLAGS)
 LockGuardPrefs_INSTALL_PATH := /Library/PreferenceBundles

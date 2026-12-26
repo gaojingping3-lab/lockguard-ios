@@ -1,6 +1,7 @@
 #import "LockGuardMonitor.h"
 #import "LockGuardAlarm.h"
 #import "LockGuardAppAudit.h"
+#import "LockGuardAppShield.h"
 #import "LockGuardCapture.h"
 #import "LockGuardConfig.h"
 #import "LockGuardIncidentStore.h"
@@ -106,8 +107,13 @@
 
     if (!cfg.enabled) {
         [[LockGuardAlarm sharedAlarm] stopAlarm];
+        [[LockGuardAppShield sharedShield] deactivateGuard];
         [self disarmAntiTheftSyncPref:NO showToast:NO];
         return;
+    }
+
+    if (!cfg.appShieldEnabled) {
+        [[LockGuardAppShield sharedShield] deactivateGuard];
     }
 
     if (cfg.alarmArmedPref && !self.isArmed) {
@@ -460,10 +466,20 @@
                        startAlarm:YES];
 }
 
-#pragma mark - Suspicious Passcode Unlock Incident Session (v2.0)
+#pragma mark - Suspicious Passcode Unlock Incident Session (v2.0 + v2.1 App Shield)
 
 - (void)startSuspiciousPasscodeIncidentSession {
     LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
+
+    // v2.1: Activate high-risk App shield immediately for this suspicious session
+    if (cfg.appShieldEnabled) {
+        [[LockGuardAppShield sharedShield] activateSuspiciousSessionGuard];
+    }
+
+    if (!cfg.passcodeUnlockVideoEnabled) {
+        return;
+    }
+
     NSString *videoPath = nil;
     NSString *incidentID = [[LockGuardIncidentStore sharedStore] createIncidentWithReason:@"面容失败后密码解锁"
                                                                                 maxRetain:cfg.vaultMaxIncidents
@@ -507,6 +523,7 @@
         // Gracefully finalize any active suspicious video or app audit on lock
         [[LockGuardCapture sharedCapture] stopVideoRecordingIfActive];
         [[LockGuardAppAudit sharedAudit] stopAuditWithReason:@"设备锁屏"];
+        [[LockGuardAppShield sharedShield] handleDeviceLocked];
 
         LockGuardConfig *cfg = [LockGuardConfig sharedConfig];
         if (cfg.enabled && cfg.autoArmOnChargeLock && !self.isArmed) {
@@ -563,7 +580,7 @@
         self.lastPasscodeSuccessTime = 0;
 
         BOOL isSuspiciousPasscodeUnlock = (cfg.enabled &&
-                                           cfg.passcodeUnlockVideoEnabled &&
+                                           (cfg.passcodeUnlockVideoEnabled || cfg.appShieldEnabled) &&
                                            !unlockedViaFaceID &&
                                            hadFaceIDFail &&
                                            (unlockedViaPasscode || YES));
@@ -576,7 +593,8 @@
         }
 
         if (unlockedViaFaceID) {
-            // Genuine owner returned via Face ID: finalize any lingering audit and deliver deferred summary
+            // Genuine owner returned via Face ID: disarm App Shield, finalize any audit, show deferred summary
+            [[LockGuardAppShield sharedShield] deactivateGuard];
             [[LockGuardCapture sharedCapture] stopVideoRecordingIfActive];
             [[LockGuardAppAudit sharedAudit] stopAuditWithReason:@"本人面容解锁"];
             [[LockGuardCapture sharedCapture] flushPendingPhotosIfNeeded];
@@ -708,6 +726,10 @@
             [self showToastMessage:msg];
         }];
     });
+}
+
+- (void)triggerTestAppShield {
+    [[LockGuardAppShield sharedShield] triggerTestShieldPreview];
 }
 
 - (void)triggerTestAlarm {

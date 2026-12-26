@@ -1,4 +1,5 @@
 #import "LockGuardRootListController.h"
+#import "LockGuardAppPickerController.h"
 #import "LockGuardVaultController.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <LocalAuthentication/LocalAuthentication.h>
@@ -48,7 +49,6 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
 - (void)authenticateBiometricsOnlyWithReason:(NSString *)reason
                                   completion:(void (^)(BOOL success, NSString *errorMsg))completion {
     LAContext *ctx = [[LAContext alloc] init];
-    // Hide the "Enter Password" fallback button completely
     ctx.localizedFallbackTitle = @"";
 
     NSError *canEvalErr = nil;
@@ -143,6 +143,7 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
                                ![value boolValue] &&
                                ([key isEqualToString:@"enabled"] ||
                                 [key isEqualToString:@"passcodeUnlockVideoEnabled"] ||
+                                [key isEqualToString:@"appShieldEnabled"] ||
                                 [key isEqualToString:@"biometricProtectPrefs"]));
 
     if (isProtectedDisable) {
@@ -168,7 +169,7 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
                                          true);
 }
 
-#pragma mark - Biometric-Only Evidence Vault
+#pragma mark - Biometric-Only Evidence Vault & High-Risk App Picker
 
 - (void)openVaultTapped {
     [self.view endEditing:YES];
@@ -182,6 +183,28 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
                          message:@"证据保险箱仅允许本人通过面容 ID 打开，无法使用锁屏密码替代。"];
         }
     }];
+}
+
+- (void)openAppPickerTapped {
+    [self.view endEditing:YES];
+    void (^openPicker)(void) = ^{
+        LockGuardAppPickerController *vc = [[LockGuardAppPickerController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    };
+
+    if ([self isBiometricPrefsProtectionEnabled]) {
+        [self authenticateBiometricsOnlyWithReason:@"管理高危保护软件列表需要验证面容 ID"
+                                        completion:^(BOOL success, NSString *errorMsg) {
+            if (success) {
+                openPicker();
+            } else {
+                [self showAlertTitle:@"验证未通过"
+                             message:@"仅本人通过面容 ID 才能修改受保护的高危软件列表。"];
+            }
+        }];
+    } else {
+        openPicker();
+    }
 }
 
 #pragma mark - Native Files Folder Picker
@@ -246,6 +269,11 @@ static NSString *const kPrefsNotify = @"com.axs.lockguard.prefs.changed";
 - (void)testVideoTapped {
     [self.view endEditing:YES];
     [self postDarwinCommand:@"com.axs.lockguard.cmd.testVideo"];
+}
+
+- (void)testAppShieldTapped {
+    [self.view endEditing:YES];
+    [self postDarwinCommand:@"com.axs.lockguard.cmd.testAppShield"];
 }
 
 - (void)testAlarmTapped {

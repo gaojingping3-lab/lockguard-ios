@@ -11,6 +11,7 @@ extern NSString *const kLockGuardPrefsChangedNotification;
 extern NSString *const kLockGuardCmdTestCaptureNotification;
 extern NSString *const kLockGuardCmdTestVideoNotification;
 extern NSString *const kLockGuardCmdTestAlarmNotification;
+extern NSString *const kLockGuardCmdTestAppShieldNotification;
 extern NSString *const kLockGuardCmdToggleArmNotification;
 extern NSString *const kLockGuardCmdFlushPendingNotification;
 
@@ -26,6 +27,11 @@ typedef NS_ENUM(NSInteger, LockGuardMotionSensitivity) {
     LockGuardMotionSensitivityLow = 0,
     LockGuardMotionSensitivityMedium = 1,
     LockGuardMotionSensitivityHigh = 2,
+};
+
+typedef NS_ENUM(NSInteger, LockGuardAppShieldMode) {
+    LockGuardAppShieldModeFaceID = 0,
+    LockGuardAppShieldModeFakeCrash = 1,
 };
 
 NSDictionary *LockGuardLoadPreferencesDictionary(void);
@@ -54,6 +60,11 @@ void LockGuardAppendEventLog(NSString *reasonTitle, NSInteger photoCount, NSStri
 @property (nonatomic, assign, readonly) NSInteger vaultMaxIncidents;
 @property (nonatomic, assign, readonly) BOOL hideGreenDotDuringCapture;
 @property (nonatomic, assign, readonly) BOOL biometricProtectPrefs;
+
+// v2.1 High-Risk App Shield (Suspicious Passcode Session)
+@property (nonatomic, assign, readonly) BOOL appShieldEnabled;
+@property (nonatomic, assign, readonly) LockGuardAppShieldMode appShieldMode;
+@property (nonatomic, copy, readonly) NSArray<NSString *> *protectedAppBundleIDs;
 
 // Capture & Save
 @property (nonatomic, assign, readonly) NSInteger capturePhotoCount;

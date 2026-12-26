@@ -14,6 +14,7 @@ NSString *const kLockGuardPrefsChangedNotification = @"com.axs.lockguard.prefs.c
 NSString *const kLockGuardCmdTestCaptureNotification = @"com.axs.lockguard.cmd.testCapture";
 NSString *const kLockGuardCmdTestVideoNotification = @"com.axs.lockguard.cmd.testVideo";
 NSString *const kLockGuardCmdTestAlarmNotification = @"com.axs.lockguard.cmd.testAlarm";
+NSString *const kLockGuardCmdTestAppShieldNotification = @"com.axs.lockguard.cmd.testAppShield";
 NSString *const kLockGuardCmdToggleArmNotification = @"com.axs.lockguard.cmd.toggleArm";
 NSString *const kLockGuardCmdFlushPendingNotification = @"com.axs.lockguard.cmd.flushPending";
 
@@ -63,7 +64,6 @@ BOOL LockGuardReadRuntimeCapturingState(void) {
         }
         NSTimeInterval updatedAt = [state[@"updatedAt"] doubleValue];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        // Allow up to 90s for configurable video recording durations (max 60s + margin)
         if (updatedAt > 0 && (now - updatedAt) > 90.0) {
             return NO;
         }
@@ -140,6 +140,10 @@ NSString *LockGuardFilesAppRoot(void) {
 @property (nonatomic, assign, readwrite) BOOL hideGreenDotDuringCapture;
 @property (nonatomic, assign, readwrite) BOOL biometricProtectPrefs;
 
+@property (nonatomic, assign, readwrite) BOOL appShieldEnabled;
+@property (nonatomic, assign, readwrite) LockGuardAppShieldMode appShieldMode;
+@property (nonatomic, copy, readwrite) NSArray<NSString *> *protectedAppBundleIDs;
+
 @property (nonatomic, assign, readwrite) NSInteger capturePhotoCount;
 @property (nonatomic, assign, readwrite) NSInteger captureIntervalMs;
 @property (nonatomic, assign, readwrite) NSInteger captureCooldownSec;
@@ -211,6 +215,27 @@ static NSInteger lg_int(NSDictionary *d, NSString *key, NSInteger def, NSInteger
     self.vaultMaxIncidents = lg_int(d, @"vaultMaxIncidents", 10, 5, 50);
     self.hideGreenDotDuringCapture = lg_bool(d, @"hideGreenDotDuringCapture", YES);
     self.biometricProtectPrefs = lg_bool(d, @"biometricProtectPrefs", YES);
+
+    self.appShieldEnabled = lg_bool(d, @"appShieldEnabled", YES);
+    NSInteger shieldMode = lg_int(d, @"appShieldMode", LockGuardAppShieldModeFaceID, 0, 1);
+    self.appShieldMode = (LockGuardAppShieldMode)shieldMode;
+
+    id rawApps = d[@"protectedAppBundleIDs"];
+    if ([rawApps isKindOfClass:[NSArray class]]) {
+        NSMutableArray<NSString *> *clean = [NSMutableArray array];
+        for (id item in (NSArray *)rawApps) {
+            if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+                [clean addObject:(NSString *)item];
+            }
+        }
+        self.protectedAppBundleIDs = clean;
+    } else {
+        // Sensible default out of the box: Photos + WeChat
+        self.protectedAppBundleIDs = @[
+            @"com.apple.mobileslideshow",
+            @"com.tencent.xin",
+        ];
+    }
 
     self.capturePhotoCount = lg_int(d, @"capturePhotoCount", 1, 1, 5);
     self.captureIntervalMs = lg_int(d, @"captureIntervalMs", 600, 300, 3000);

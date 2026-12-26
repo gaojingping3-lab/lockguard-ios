@@ -49,7 +49,7 @@
 			<key>label</key>
 			<string>隐蔽录像与行为审计（v2.0）</string>
 			<key>footerText</key>
-			<string>当别人刷脸失败后改用密码解锁时，手机表面保持绝对静默（不弹窗不震动），暗中录制无声前置视频并记录其打开过的软件与停留时长，全部加密隔离存进证据保险箱；直到下次你本人刷 Face ID 解锁才悄悄提示。</string>
+			<string>当别人刷脸失败后改用密码解锁时，手机表面保持绝对静默（不弹窗不震动），暗中录制无声前置视频并记录其打开过的软件与停留时长，全部隔离存进证据保险箱；直到下次你本人刷 Face ID 解锁才悄悄提示。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -202,7 +202,73 @@
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
 
-		<!-- 3. 面容与密码失败触发 -->
+		<!-- 3. v2.1 高危 App 临时防偷看拦截 -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>高危 App 临时防偷看锁（v2.1）</string>
+			<key>footerText</key>
+			<string>平时本人刷 Face ID 解锁手机完全无感直开；仅在“面容失败后密码解锁”的可疑会话里，打开你勾选的高危软件会立即触发纯面容拦截或伪装报错退回桌面，直到本人刷 Face ID 解锁后自动解除。全程零注入目标 App。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>appShieldEnabled</string>
+			<key>label</key>
+			<string>启用高危 App 临时拦截</string>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>defaults</key>
+			<string>com.axs.lockguard</string>
+			<key>key</key>
+			<string>appShieldMode</string>
+			<key>label</key>
+			<string>拦截方式</string>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>纯面容拦截（仅 Face ID 放行）</string>
+				<string>伪装报错劝退（显示应用异常并退回）</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.axs.lockguard.prefs.changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>选择受保护的高危软件（默认含照片/微信）</string>
+			<key>action</key>
+			<string>openAppPickerTapped</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>立即预览拦截弹窗效果</string>
+			<key>action</key>
+			<string>testAppShieldTapped</string>
+		</dict>
+
+		<!-- 4. 面容与密码失败触发 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -324,7 +390,7 @@
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
 
-		<!-- 4. 抓拍张数与保存设置 -->
+		<!-- 5. 抓拍张数与保存设置 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -488,7 +554,7 @@
 			<string>resetFolderTapped</string>
 		</dict>
 
-		<!-- 5. 拔线、移动与防操作布防 -->
+		<!-- 6. 拔线、移动与防操作布防 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -698,7 +764,7 @@
 			<string>com.axs.lockguard.prefs.changed</string>
 		</dict>
 
-		<!-- 6. 拦截记录与测试 -->
+		<!-- 7. 拦截记录与测试 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>

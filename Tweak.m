@@ -223,6 +223,8 @@ static void LockGuardDarwinCallback(CFNotificationCenterRef center,
         [[LockGuardMonitor sharedMonitor] triggerTestCapture];
     } else if ([notif isEqualToString:kLockGuardCmdTestVideoNotification]) {
         [[LockGuardMonitor sharedMonitor] triggerTestVideo];
+    } else if ([notif isEqualToString:kLockGuardCmdTestAppShieldNotification]) {
+        [[LockGuardMonitor sharedMonitor] triggerTestAppShield];
     } else if ([notif isEqualToString:kLockGuardCmdTestAlarmNotification]) {
         [[LockGuardMonitor sharedMonitor] triggerTestAlarm];
     } else if ([notif isEqualToString:kLockGuardCmdToggleArmNotification]) {
@@ -351,6 +353,7 @@ static void InstallSpringBoardHooks(void) {
         kLockGuardPrefsChangedNotification,
         kLockGuardCmdTestCaptureNotification,
         kLockGuardCmdTestVideoNotification,
+        kLockGuardCmdTestAppShieldNotification,
         kLockGuardCmdTestAlarmNotification,
         kLockGuardCmdToggleArmNotification,
         kLockGuardCmdFlushPendingNotification,

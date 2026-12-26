@@ -22,6 +22,7 @@
 
 - (void)triggerTestCapture;
 - (void)triggerTestVideo;
+- (void)triggerTestAppShield;
 - (void)triggerTestAlarm;
 
 @end
